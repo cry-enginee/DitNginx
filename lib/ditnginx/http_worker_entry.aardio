@@ -1,0 +1,1687 @@
+// DitNginx High-Performance Cross-Platform Multi-Core HTTP/HTTPS/Proxy/Static/WS Worker Entry
+import JSON;
+import zlib;
+import base64;
+import ditnginx.upstream;
+import ditnginx.ssl;
+
+var isWin = (_OS == "windows");
+
+// Double-buffered shared config memory (2 x 256KB slots = 512KB total)
+var CFG_SLOT_SIZE = 262144;
+var cfgLenAtom = sync.atomic("ditnginx:cfg_len", 0);
+var cfgLen0Atom = sync.atomic("ditnginx:cfg_len_0", 0);
+var cfgLen1Atom = sync.atomic("ditnginx:cfg_len_1", 0);
+var cfgGenAtom = sync.atomic("ditnginx:cfg_gen", 0);
+var cfgBuf = sync.buffer("ditnginx:cfg_json", CFG_SLOT_SIZE * 2);
+var logChan = sync.channel("ditnginx:log_ch", 8192);
+
+var aReqTotal = sync.atomic("ditnginx:req_total", 0);
+var aReqActive = sync.atomic("ditnginx:req_active", 0);
+var aConnActive = sync.atomic("ditnginx:conn_active", 0);
+var aConnAccepted = sync.atomic("ditnginx:conn_accepted", 0);
+var aS2xx = sync.atomic("ditnginx:status_2xx", 0);
+var aS3xx = sync.atomic("ditnginx:status_3xx", 0);
+var aS4xx = sync.atomic("ditnginx:status_4xx", 0);
+var aS5xx = sync.atomic("ditnginx:status_5xx", 0);
+var aBytesIn = sync.atomic("ditnginx:bytes_in", 0);
+var aBytesOut = sync.atomic("ditnginx:bytes_out", 0);
+var aCacheHits = sync.atomic("ditnginx:cache_hits", 0);
+var aCacheMiss = sync.atomic("ditnginx:cache_misses", 0);
+var aRateLim = sync.atomic("ditnginx:rate_limited", 0);
+var aFailover = sync.atomic("ditnginx:failover_retries", 0);
+var aLatSum = sync.atomic("ditnginx:latency_sum_us", 0);
+var aLatCnt = sync.atomic("ditnginx:latency_count", 0);
+
+var MAX_HEADER_BYTES = 32768;
+var MAX_UPSTREAM_HEADER_BYTES = 65536;
+var STREAM_THRESHOLD_BYTES = 2 * 1024 * 1024;
+var MAX_RATE_BUCKETS = 16384;
+var MAX_PROXY_CACHE_ITEMS = 2048;
+var MAX_URI_CACHE_ITEMS = 4096;
+
+var MIME_MAP = {
+    [".html"] = "text/html; charset=utf-8";
+    [".htm"]  = "text/html; charset=utf-8";
+    [".css"]  = "text/css; charset=utf-8";
+    [".js"]   = "application/javascript; charset=utf-8";
+    [".mjs"]  = "application/javascript; charset=utf-8";
+    [".json"] = "application/json; charset=utf-8";
+    [".xml"]  = "application/xml; charset=utf-8";
+    [".txt"]  = "text/plain; charset=utf-8";
+    [".md"]   = "text/markdown; charset=utf-8";
+    [".svg"]  = "image/svg+xml";
+    [".png"]  = "image/png";
+    [".jpg"]  = "image/jpeg";
+    [".jpeg"] = "image/jpeg";
+    [".gif"]  = "image/gif";
+    [".webp"] = "image/webp";
+    [".ico"]  = "image/x-icon";
+    [".woff"] = "font/woff";
+    [".woff2"] = "font/woff2";
+    [".ttf"]  = "font/ttf";
+    [".pdf"]  = "application/pdf";
+    [".zip"]  = "application/zip";
+    [".wasm"] = "application/wasm";
+};
+
+var STATUS_REASON = {
+    [101] = "Switching Protocols";
+    [200] = "OK";
+    [201] = "Created";
+    [204] = "No Content";
+    [206] = "Partial Content";
+    [301] = "Moved Permanently";
+    [302] = "Found";
+    [304] = "Not Modified";
+    [400] = "Bad Request";
+    [401] = "Unauthorized";
+    [403] = "Forbidden";
+    [404] = "Not Found";
+    [405] = "Method Not Allowed";
+    [413] = "Payload Too Large";
+    [416] = "Range Not Satisfiable";
+    [429] = "Too Many Requests";
+    [431] = "Request Header Fields Too Large";
+    [500] = "Internal Server Error";
+    [501] = "Not Implemented";
+    [502] = "Bad Gateway";
+    [503] = "Service Unavailable";
+    [504] = "Gateway Timeout";
+};
+
+var HOP_BY_HOP_REQ = {
+    ["connection"] = true;
+    ["keep-alive"] = true;
+    ["proxy-authenticate"] = true;
+    ["proxy-authorization"] = true;
+    ["proxy-connection"] = true;
+    ["te"] = true;
+    ["trailer"] = true;
+    ["transfer-encoding"] = true;
+    ["upgrade"] = true;
+    ["content-length"] = true;
+};
+
+var HOP_BY_HOP_RESP = {
+    ["connection"] = true;
+    ["keep-alive"] = true;
+    ["proxy-authenticate"] = true;
+    ["proxy-authorization"] = true;
+    ["proxy-connection"] = true;
+    ["te"] = true;
+    ["trailer"] = true;
+    ["transfer-encoding"] = true;
+    ["content-length"] = true;
+};
+
+var WIN_RESERVED_DEV = {
+    ["con"] = true; ["prn"] = true; ["aux"] = true; ["nul"] = true;
+    ["com1"] = true; ["com2"] = true; ["com3"] = true; ["com4"] = true; ["com5"] = true;
+    ["com6"] = true; ["com7"] = true; ["com8"] = true; ["com9"] = true;
+    ["lpt1"] = true; ["lpt2"] = true; ["lpt3"] = true; ["lpt4"] = true; ["lpt5"] = true;
+    ["lpt6"] = true; ["lpt7"] = true; ["lpt8"] = true; ["lpt9"] = true;
+};
+
+var getReason = function(code) {
+    return STATUS_REASON[code] || "OK";
+};
+
+var getMime = function(path) {
+    var dot = string.lastIndexOf(path, ".");
+    if(!dot) return "application/octet-stream";
+    var ext = string.lower(string.slice(path, dot));
+    return MIME_MAP[ext] || "application/octet-stream";
+};
+
+var sanitizeHeaderValue = function(v) {
+    var s = tostring(v === null ? "" : v);
+    if(string.indexOf(s, '\r') == null && string.indexOf(s, '\n') == null) return s;
+    var parts = {};
+    for(i = 1; #s; 1) {
+        var b = s[i];
+        if(b != 0x0D && b != 0x0A) table.push(parts, string.slice(s, i, i));
+    }
+    return string.join(parts, "");
+};
+
+var htmlEscape = function(s) {
+    var raw = tostring(s || "");
+    var parts = {};
+    for(i = 1; #raw; 1) {
+        var b = raw[i];
+        if(b == 0x26/*'&'*/) table.push(parts, "&amp;");
+        elseif(b == 0x3C/*'<'*/) table.push(parts, "&lt;");
+        elseif(b == 0x3E/*'>'*/) table.push(parts, "&gt;");
+        elseif(b == 0x22/*'"'*/) table.push(parts, "&quot;");
+        elseif(b == 0x27/*"'"*/) table.push(parts, "&#39;");
+        else table.push(parts, string.slice(raw, i, i));
+    }
+    return string.join(parts, "");
+};
+
+var replaceLiteral = function(str, needle, repl) {
+    var s = tostring(str || "");
+    var pos = string.indexOf(s, needle);
+    if(!pos) return s;
+    var out = {};
+    var cur = 1;
+    var nlen = #needle;
+    while(pos) {
+        if(pos > cur) table.push(out, string.slice(s, cur, pos - 1));
+        table.push(out, repl);
+        cur = pos + nlen;
+        pos = string.indexOf(s, needle, cur);
+    }
+    if(cur <= #s) table.push(out, string.slice(s, cur));
+    return string.join(out, "");
+};
+
+var urlEncodeSeg = function(s) {
+    var raw = tostring(s || "");
+    var parts = {};
+    for(i = 1; #raw; 1) {
+        var b = raw[i];
+        if((b >= 0x30 && b <= 0x39) || (b >= 0x41 && b <= 0x5A) || (b >= 0x61 && b <= 0x7A) ||
+           b == 0x2D || b == 0x2E || b == 0x5F || b == 0x7E) {
+            table.push(parts, string.slice(raw, i, i));
+        } else {
+            table.push(parts, string.format("%%%02X", b));
+        }
+    }
+    return string.join(parts, "");
+};
+
+var resolvePath = function(baseDir, p) {
+    if(!p || #p == 0) return "";
+    if(isWin) {
+        if(string.match(p, "^[A-Za-z]\:") || string.startWith(p, "\\\\")) return io.fullpath(p);
+        return io.fullpath(io.joinpath(baseDir, string.trimleft(p, "/\\")));
+    }
+    if(string.startWith(p, "/")) return io.fullpath(p);
+    return io.fullpath(io.joinpath(baseDir, p));
+};
+
+var parseCfg = function() {
+    for(tryIdx = 1; 4; 1) {
+        var gen = cfgGenAtom.get();
+        var slot = gen % 2;
+        var n = (slot == 0) ? cfgLen0Atom.get() : cfgLen1Atom.get();
+        var off = (slot == 0) ? 1 : (1 + CFG_SLOT_SIZE);
+        if(n <= 0) {
+            n = cfgLenAtom.get();
+            off = 1;
+        }
+        if(n <= 0 || n > CFG_SLOT_SIZE) return null;
+        var s = cfgBuf.read(off, n);
+        if(cfgGenAtom.get() != gen) continue;
+        if(!s || #s == 0) return null;
+        var ok, obj = call(JSON.parse, JSON, s);
+        if(ok && type(obj) == "table") return obj;
+    }
+    return null;
+};
+
+var cfg = parseCfg();
+if(!cfg) return -1;
+
+var baseDir = cfg._baseDir || ".";
+var listenPort = WORKER_PORT;
+var router = ditnginx.upstream.UpstreamRouter(cfg.upstreams || {});
+
+var myServers = {};
+var isSslPort = false;
+if(cfg.http_servers) {
+    for(i = 1; #cfg.http_servers; 1) {
+        var s = cfg.http_servers[i];
+        if(s.enabled !== false && tonumber(s.listen_port) == listenPort) {
+            table.push(myServers, s);
+            if(s.ssl) isSslPort = true;
+        }
+    }
+}
+
+var tlsCtxById = {};
+var defaultTlsCtx = null;
+var sniCertRules = {};
+if(isSslPort && cfg.ssl_certs) {
+    for(i = 1; #cfg.ssl_certs; 1) {
+        var c = cfg.ssl_certs[i];
+        var opts = { server = true, alpn = c.alpn || "http/1.1" };
+        if(c.pfxFile && #c.pfxFile > 0) {
+            opts.pfxFile = resolvePath(baseDir, c.pfxFile);
+            if(c.password && #c.password > 0) opts.password = c.password;
+        } else {
+            if(c.certFile && #c.certFile > 0) opts.certFile = resolvePath(baseDir, c.certFile);
+            if(c.keyFile && #c.keyFile > 0) opts.keyFile = resolvePath(baseDir, c.keyFile);
+        }
+        var ctx, err = aio.tlsContext(opts);
+        if(ctx) {
+            tlsCtxById[c.id] = ctx;
+            if(!defaultTlsCtx || c.id == "default") defaultTlsCtx = ctx;
+            if(c.domains) {
+                for(di = 1; #c.domains; 1) {
+                    table.push(sniCertRules, { pattern = c.domains[di], ctx = ctx });
+                }
+            }
+        } else {
+            logChan.trySend("E|[SSL] Failed to load cert '" ++ tostring(c.id) ++ "': " ++ tostring(err));
+        }
+    }
+}
+
+var pickTlsContextForSni = function(sni) {
+    if(sni && #sni > 0) {
+        for(i = 1; #myServers; 1) {
+            var srv = myServers[i];
+            if(srv.ssl && srv.ssl_cert_id && tlsCtxById[srv.ssl_cert_id] && srv.server_names) {
+                for(ni = 1; #srv.server_names; 1) {
+                    if(ditnginx.ssl.matchSniDomain(srv.server_names[ni], sni)) {
+                        return tlsCtxById[srv.ssl_cert_id];
+                    }
+                }
+            }
+        }
+        for(i = 1; #sniCertRules; 1) {
+            if(ditnginx.ssl.matchSniDomain(sniCertRules[i].pattern, sni)) {
+                return sniCertRules[i].ctx;
+            }
+        }
+    }
+    if(#myServers > 0 && myServers[1].ssl_cert_id && tlsCtxById[myServers[1].ssl_cert_id]) {
+        return tlsCtxById[myServers[1].ssl_cert_id];
+    }
+    return defaultTlsCtx;
+};
+
+var matchHost = function(hostHdr) {
+    var h = string.lower(string.trim(hostHdr || ""));
+    var colon = string.indexOf(h, ":");
+    if(colon) h = string.slice(h, 1, colon - 1);
+    var defSrv = myServers[1];
+    for(i = 1; #myServers; 1) {
+        var srv = myServers[i];
+        if(srv.server_names) {
+            for(ni = 1; #srv.server_names; 1) {
+                var sn = string.lower(string.trim(srv.server_names[ni]));
+                if(sn == h) return srv;
+                if(string.startWith(sn, "*.") && string.endWith(h, string.slice(sn, 2))) return srv;
+            }
+        }
+    }
+    return defSrv;
+};
+
+var resolveSafeRedirectHost = function(srv, rawHostHdr) {
+    var h = string.lower(string.trim(rawHostHdr || ""));
+    if(string.startWith(h, "[")) {
+        var rb = string.indexOf(h, "]");
+        if(rb) h = string.slice(h, 1, rb);
+    } else {
+        var col = string.indexOf(h, ":");
+        if(col) h = string.slice(h, 1, col - 1);
+    }
+    var validChars = (#h > 0 && #h <= 253 && string.match(h, "^[a-z0-9.\-\[\]:]+$") != null);
+    var firstNamed = null;
+    var hasWildcardAny = false;
+    if(srv.server_names) {
+        for(i = 1; #srv.server_names; 1) {
+            var sn = string.lower(string.trim(srv.server_names[i]));
+            if(sn == "_") {
+                hasWildcardAny = true;
+            } else {
+                if(!firstNamed && !string.startWith(sn, "*.")) firstNamed = sn;
+                if(validChars && ditnginx.ssl.matchSniDomain(sn, h)) return h;
+            }
+        }
+    }
+    if(firstNamed) return firstNamed;
+    if(hasWildcardAny && validChars) return h;
+    return "localhost";
+};
+
+var matchLocation = function(srv, reqPath) {
+    var locs = srv.locations;
+    if(!locs || #locs == 0) return null;
+    var bestPrefix = null;
+    var bestPrefixLen = -1;
+    var bestPrefixStop = false;
+
+    for(i = 1; #locs; 1) {
+        var l = locs[i];
+        if(l.match_type == "exact" && l.path == reqPath) return l;
+    }
+    for(i = 1; #locs; 1) {
+        var l = locs[i];
+        var mt = l.match_type || "prefix";
+        if(mt == "prefix" || mt == "prefix_stop") {
+            var lp = l.path || "/";
+            if(string.startWith(reqPath, lp) && #lp > bestPrefixLen) {
+                // If location uses alias without trailing slash, enforce slash boundary
+                if(l.alias && #l.alias > 0 && !string.endWith(lp, "/")) {
+                    if(reqPath != lp && !string.startWith(reqPath, lp ++ "/")) {
+                        continue;
+                    }
+                }
+                bestPrefix = l;
+                bestPrefixLen = #lp;
+                bestPrefixStop = (mt == "prefix_stop");
+            }
+        }
+    }
+    if(bestPrefixStop && bestPrefix) return bestPrefix;
+
+    for(i = 1; #locs; 1) {
+        var l = locs[i];
+        var mt = l.match_type;
+        if(mt == "regex" && l.path) {
+            if(string.match(reqPath, l.path)) return l;
+        } elseif(mt == "regex_ci" && l.path) {
+            if(string.match(string.lower(reqPath), string.lower(l.path))) return l;
+        }
+    }
+    return bestPrefix || locs[1];
+};
+
+var staticCache = {};
+var staticUriCache = {};
+var staticUriCacheCount = 0;
+var staticCacheBytes = 0;
+var MAX_STATIC_CACHE = 32 * 1024 * 1024;
+var proxyCache = {};
+var proxyCacheCount = 0;
+var rateBuckets = {};
+var rateBucketCount = 0;
+var ipConns = {};
+var connPool = {};
+var activeConns = {};
+var connSeq = 0;
+
+var getPooledConn = function(host, port) {
+    var k = host ++ ":" ++ tostring(port);
+    var q = connPool[k];
+    if(q && #q > 0) return table.remove(q);
+    return null;
+};
+
+var putPooledConn = function(host, port, conn, maxKeep) {
+    if(!conn || maxKeep <= 0) {
+        if(conn) conn.close();
+        return;
+    }
+    var k = host ++ ":" ++ tostring(port);
+    var q = connPool[k];
+    if(!q) { q = {}; connPool[k] = q; }
+    if(#q < maxKeep) table.push(q, conn);
+    else conn.close();
+};
+
+var isGzipMime = function(mime, typesStr) {
+    if(!mime) return false;
+    var semi = string.indexOf(mime, ";");
+    var base = string.lower(string.trim(semi ? string.slice(mime, 1, semi - 1) : mime));
+    if(base == "text/html") return true;
+    return string.indexOf(typesStr || "", base) != null;
+};
+
+var ipv4ToU32 = function(ipStr) {
+    if(!ipStr || type(ipStr) != "string") return null;
+    var parts = string.split(string.trim(ipStr), ".");
+    if(#parts != 4) return null;
+    var nums = {};
+    for(i = 1; 4; 1) {
+        var part = parts[i];
+        if(#part == 0 || #part > 3) return null;
+        for(ci = 1; #part; 1) {
+            var b = part[ci];
+            if(b < 0x30 || b > 0x39) return null;
+        }
+        var n = tonumber(part);
+        if(n === null || n < 0 || n > 255) return null;
+        nums[i] = n;
+    }
+    return ((nums[1] * 16777216.0) + (nums[2] * 65536.0) + (nums[3] * 256.0) + nums[4]);
+};
+
+var matchIpRule = function(rule, clientIp, clientU32) {
+    if(!rule) return false;
+    var r = string.trim(tostring(rule));
+    if(r == "all") return true;
+    if(r == clientIp) return true;
+    var sl = string.indexOf(r, "/");
+    if(sl && clientU32 !== null) {
+        var netIp = string.slice(r, 1, sl - 1);
+        var bits = tonumber(string.slice(r, sl + 1));
+        var netU32 = ipv4ToU32(netIp);
+        if(netU32 !== null && bits !== null && bits >= 0 && bits <= 32) {
+            var bInt = math.floor(bits);
+            if(bInt == 0) return true;
+            var div = 1.0;
+            for(sh = 1; 32 - bInt; 1) div = div * 2.0;
+            return math.floor(clientU32 / div) == math.floor(netU32 / div);
+        }
+    }
+    return false;
+};
+
+var checkIpAcl = function(loc, ip) {
+    var ipU32 = null;
+    var hasRules = (loc.deny_ips && #loc.deny_ips > 0) || (loc.allow_ips && #loc.allow_ips > 0);
+    if(!hasRules) return true;
+    ipU32 = ipv4ToU32(ip);
+
+    // Note: evaluate allow before deny if allow is explicitly configured and deny ends with "all"
+    if(loc.allow_ips && #loc.allow_ips > 0) {
+        for(i = 1; #loc.allow_ips; 1) {
+            if(matchIpRule(loc.allow_ips[i], ip, ipU32)) {
+                // Check if explicitly denied by a more specific non-'all' deny rule before accepting
+                if(loc.deny_ips) {
+                    for(di = 1; #loc.deny_ips; 1) {
+                        var dr = string.trim(tostring(loc.deny_ips[di] || ""));
+                        if(dr != "all" && matchIpRule(dr, ip, ipU32)) return false;
+                    }
+                }
+                return true;
+            }
+        }
+        return false;
+    }
+    if(loc.deny_ips) {
+        for(i = 1; #loc.deny_ips; 1) {
+            if(matchIpRule(loc.deny_ips[i], ip, ipU32)) return false;
+        }
+    }
+    return true;
+};
+
+var checkRateLimit = function(srv, loc, ip) {
+    var rl = srv.rate_limit;
+    var rps = (loc && loc.rate_limit_rps && loc.rate_limit_rps > 0) ? loc.rate_limit_rps : ((rl && rl.enabled) ? tonumber(rl.rate_per_sec) : 0);
+    if(!rps || rps <= 0) return true;
+    var burst = (rl && tonumber(rl.burst)) ? tonumber(rl.burst) : rps;
+    var key = ip ++ "|" ++ (loc ? (loc.path || "/") : "/");
+    var now = time.tick();
+    var b = rateBuckets[key];
+    if(!b) {
+        if(rateBucketCount >= MAX_RATE_BUCKETS) {
+            var newMap = {};
+            var kept = 0;
+            for(bk, bv in rateBuckets) {
+                if((now - bv.last) < 30000 && kept < (MAX_RATE_BUCKETS / 2)) {
+                    newMap[bk] = bv;
+                    kept += 1;
+                }
+            }
+            rateBuckets = newMap;
+            rateBucketCount = kept;
+        }
+        rateBuckets[key] = { tokens = burst - 1, last = now };
+        rateBucketCount += 1;
+        return true;
+    }
+    var elapsed = (now - b.last) / 1000.0;
+    if(elapsed > 0) {
+        b.tokens = math.min(burst, b.tokens + elapsed * rps);
+        b.last = now;
+    }
+    if(b.tokens >= 1) {
+        b.tokens = b.tokens - 1;
+        return true;
+    }
+    return false;
+};
+
+var recordStatus = function(code) {
+    if(code >= 200 && code < 300) aS2xx.add(1);
+    elseif(code >= 300 && code < 400) aS3xx.add(1);
+    elseif(code >= 400 && code < 500) aS4xx.add(1);
+    elseif(code >= 500) aS5xx.add(1);
+};
+
+var serverHeaderVal = (cfg.global && cfg.global.server_tokens) ? ("DitNginx/2.0 (" ++ aio.backend() ++ ")") : "DitNginx";
+
+var buildHeadWithCookies = function(code, reason, hdrs, setCookies, contentLen, ka) {
+    if(setCookies && #setCookies > 0) {
+        var cleanHdrs = {};
+        for(hk, hv in hdrs) {
+            if(string.lower(hk) != "set-cookie") cleanHdrs[hk] = sanitizeHeaderValue(hv);
+        }
+        var baseHead = aio.buildHttpResponseHead(code, reason, cleanHdrs, contentLen, ka);
+        var cookieLines = {};
+        for(i = 1; #setCookies; 1) {
+            table.push(cookieLines, "Set-Cookie: " ++ sanitizeHeaderValue(setCookies[i]) ++ '\r\n');
+        }
+        return string.slice(baseHead, 1, #baseHead - 2) ++ string.join(cookieLines, "") ++ '\r\n';
+    }
+    return aio.buildHttpResponseHead(code, reason, hdrs, contentLen, ka);
+};
+
+var sendSimple = function(c, code, body, ctype, extraHdrs, ka) {
+    var hdrs = {};
+    if(extraHdrs) {
+        for(hk, hv in extraHdrs) hdrs[hk] = sanitizeHeaderValue(hv);
+    }
+    hdrs["Content-Type"] = ctype || "text/plain; charset=utf-8";
+    hdrs["Server"] = serverHeaderVal;
+    var b = body || "";
+    var head = aio.buildHttpResponseHead(code, getReason(code), hdrs, #b, ka);
+    c.send(head, b);
+    aBytesOut.add(#head + #b);
+    recordStatus(code);
+    return code, #b;
+};
+
+var hexNibble = function(b) {
+    if(b >= 0x30 && b <= 0x39) return b - 0x30;
+    if(b >= 0x41 && b <= 0x46) return b - 0x41 + 10;
+    if(b >= 0x61 && b <= 0x66) return b - 0x61 + 10;
+    return null;
+};
+
+// Percent-decode URI path and reject null bytes, control chars, NTFS ADS ':', and '..' segments
+var decodeAndValidateUriPath = function(rawUriPath) {
+    var p = rawUriPath || "/";
+    var q = string.indexOf(p, "?");
+    if(q) p = string.slice(p, 1, q - 1);
+
+    if(string.indexOf(p, "%") != null) {
+        var decParts = {};
+        var idx = 1;
+        var plen = #p;
+        while(idx <= plen) {
+            var b = p[idx];
+            if(b == 0x25/*'%'*/) {
+                if(idx + 2 > plen) return null;
+                var h1 = hexNibble(p[idx + 1]);
+                var h2 = hexNibble(p[idx + 2]);
+                if(h1 === null || h2 === null) return null;
+                table.push(decParts, string.pack(h1 * 16 + h2));
+                idx += 3;
+            } else {
+                table.push(decParts, string.slice(p, idx, idx));
+                idx += 1;
+            }
+        }
+        p = string.join(decParts, "");
+    }
+    // Block null byte, NTFS stream/drive colon, or control characters
+    for(i = 1; #p; 1) {
+        var ch = p[i];
+        if(ch < 0x20 || ch == 0x3A/*':'*/) return null;
+    }
+    p = string.replace(p, "\\", "/");
+
+    var segs = string.split(p, "/");
+    var cleanSegs = {};
+    for(i = 1; #segs; 1) {
+        var seg = segs[i];
+        if(#seg == 0 || seg == ".") continue;
+        var trimmed = isWin ? string.trimright(seg, ". ") : seg;
+        if(#trimmed == 0 || seg == ".." || trimmed == "..") return null;
+        if(isWin) {
+            var dotPos = string.indexOf(trimmed, ".");
+            var baseName = string.lower(dotPos ? string.slice(trimmed, 1, dotPos - 1) : trimmed);
+            if(WIN_RESERVED_DEV[baseName]) return null;
+        }
+        table.push(cleanSegs, seg);
+    }
+    return "/" ++ string.join(cleanSegs, "/"), string.join(cleanSegs, "/");
+};
+
+var normSlashPath = function(p) {
+    var s = string.replace(io.fullpath(p) || "", "\\", "/");
+    if(#s > 1 && string.endWith(s, "/")) s = string.slice(s, 1, #s - 1);
+    if(isWin) s = string.lower(s);
+    return s;
+};
+
+var isPathWithinRoot = function(rootDir, targetPath) {
+    if(!rootDir || !targetPath) return false;
+    var fullRoot = normSlashPath(rootDir);
+    var fullTarget = normSlashPath(targetPath);
+    if(#fullRoot == 0 || #fullTarget == 0) return false;
+    if(fullTarget == fullRoot) return true;
+    var prefix = (fullRoot == "/") ? "/" : (fullRoot ++ "/");
+    return string.startWith(fullTarget, prefix);
+};
+
+var readStaticEntry = function(filePath, allowGzip, gzLevel) {
+    var now = time.tick();
+    var ce = staticCache[filePath];
+    if(ce && (now - ce.cachedAt) < 3000) {
+        aCacheHits.add(1);
+        return ce;
+    }
+    if(!io.exist(filePath)) return null;
+    var f = io.open(filePath, "rb");
+    if(!f) return null;
+    var data = f.read(-1);
+    f.close();
+    if(data === null) return null;
+    aCacheMiss.add(1);
+    var sz = #data;
+    var mime = getMime(filePath);
+    var etag = '"' ++ tostring(sz) ++ "-" ++ tostring(now) ++ '"';
+    if(crypto && crypto.md5 && sz <= 1048576) {
+        var d = crypto.md5(data);
+        if(d && #d >= 4) etag = '"' ++ string.format("%02x%02x%02x%02x-%x", d[1], d[2], d[3], d[4], sz) ++ '"';
+    }
+    var gzData = null;
+    if(allowGzip && sz >= (cfg.global.gzip_min_length || 256) && sz <= 4194304 && isGzipMime(mime, cfg.global.gzip_types)) {
+        gzData = zlib.gzCompress(data, gzLevel || 5);
+        if(gzData && #gzData >= sz) gzData = null;
+    }
+    var entry = { body = data, gzBody = gzData, mime = mime, size = sz, etag = etag, cachedAt = now, wireMap = {} };
+    if(sz <= 2097152) {
+        if(staticCacheBytes + sz > MAX_STATIC_CACHE) {
+            staticCache = {};
+            staticUriCache = {};
+            staticUriCacheCount = 0;
+            staticCacheBytes = 0;
+        }
+        staticCache[filePath] = entry;
+        staticCacheBytes += sz;
+    }
+    return entry;
+};
+
+var getStaticWirePackets = function(entry, loc) {
+    var wk = loc._wireKey;
+    if(!wk) {
+        if(!loc.add_headers) {
+            wk = "_def_";
+        } else {
+            var parts = {};
+            for(hk, hv in loc.add_headers) {
+                table.push(parts, tostring(hk) ++ ":" ++ sanitizeHeaderValue(hv));
+            }
+            if(#parts == 0) {
+                wk = "_def_";
+            } else {
+                table.sort(parts);
+                wk = string.join(parts, "|");
+            }
+        }
+        loc._wireKey = wk;
+    }
+    if(!entry.wireMap) entry.wireMap = {};
+    var w = entry.wireMap[wk];
+    if(!w) {
+        var baseH = {};
+        if(loc.add_headers) {
+            for(hk, hv in loc.add_headers) baseH[hk] = sanitizeHeaderValue(hv);
+        }
+        baseH["Content-Type"] = entry.mime;
+        baseH["ETag"] = entry.etag;
+        baseH["Accept-Ranges"] = "bytes";
+        baseH["Server"] = serverHeaderVal;
+        w = {
+            ka = aio.buildHttpResponseHead(200, "OK", baseH, #entry.body, true) ++ entry.body;
+            close = aio.buildHttpResponseHead(200, "OK", baseH, #entry.body, false) ++ entry.body;
+        };
+        if(entry.gzBody) {
+            var gzH = table.clone(baseH);
+            gzH["Content-Encoding"] = "gzip";
+            gzH["Vary"] = "Accept-Encoding";
+            w.gzKa = aio.buildHttpResponseHead(200, "OK", gzH, #entry.gzBody, true) ++ entry.gzBody;
+            w.gzClose = aio.buildHttpResponseHead(200, "OK", gzH, #entry.gzBody, false) ++ entry.gzBody;
+        }
+        entry.wireMap[wk] = w;
+    }
+    return w;
+};
+
+var buildAutoindexHtml = function(dirPath, cleanReqPath) {
+    var entries = io.list(dirPath) || {};
+    var dirs = {};
+    var files = {};
+    for(i = 1; #entries; 1) {
+        var nm = tostring(entries[i]);
+        if(nm != "." && nm != "..") {
+            if(io.isDir(io.joinpath(dirPath, nm))) table.push(dirs, nm);
+            else table.push(files, nm);
+        }
+    }
+    table.sort(dirs);
+    table.sort(files);
+    var safeTitle = htmlEscape(cleanReqPath);
+    var parts = { '<!doctype html><html><head><meta charset="utf-8"><title>Index of ' ++ safeTitle ++ '</title><style>body{font-family:monospace;background:#0f172a;color:#e2e8f0;padding:24px}a{color:#38bdf8;text-decoration:none;display:block;padding:4px 0}a:hover{text-decoration:underline}</style></head><body><h2>Index of ' ++ safeTitle ++ '</h2><hr>' };
+    if(cleanReqPath != "/") table.push(parts, '<a href="../">../</a>');
+    for(i = 1; #dirs; 1) {
+        var dname = dirs[i];
+        table.push(parts, '<a href="' ++ urlEncodeSeg(dname) ++ '/">' ++ htmlEscape(dname) ++ '/</a>');
+    }
+    for(i = 1; #files; 1) {
+        var fname = files[i];
+        table.push(parts, '<a href="' ++ urlEncodeSeg(fname) ++ '">' ++ htmlEscape(fname) ++ '</a>');
+    }
+    table.push(parts, '<hr><small>DitNginx/2.0</small></body></html>');
+    return string.join(parts, "");
+};
+
+var handleStatic = function(c, srv, loc, req, ka) {
+    var rawReqPath = req.path || "/";
+    var now = time.tick();
+    var uriKey = (srv.id || "") ++ "|" ++ (loc.path || "/") ++ "|" ++ rawReqPath;
+    var cachedUri = staticUriCache[uriKey];
+    var resolvedFile = null;
+    if(cachedUri && (now - cachedUri.at) < 3000) {
+        resolvedFile = cachedUri.file;
+    }
+
+    if(!resolvedFile) {
+        var cleanPath, relWin = decodeAndValidateUriPath(rawReqPath);
+        if(!cleanPath) return sendSimple(c, 403, "403 Forbidden", "text/plain", null, ka);
+
+        var rootRaw = (loc.root && #loc.root > 0) ? loc.root : (srv.root || "html");
+        var rootDir = resolvePath(baseDir, rootRaw);
+
+        if(loc.alias && #loc.alias > 0) {
+            rootDir = resolvePath(baseDir, loc.alias);
+            var lpath = loc.path || "/";
+            var lpathNoTrail = (#lpath > 1 && string.endWith(lpath, "/")) ? string.slice(lpath, 1, #lpath - 1) : lpath;
+            var subPath;
+            if(lpathNoTrail == "/") {
+                subPath = cleanPath;
+            } elseif(cleanPath == lpathNoTrail) {
+                subPath = "/";
+            } elseif(string.startWith(cleanPath, lpathNoTrail ++ "/")) {
+                subPath = string.slice(cleanPath, #lpathNoTrail + 1);
+            } else {
+                // Alias off-by-slash attempt (e.g. location /static vs /static../secret)
+                return sendSimple(c, 403, "403 Forbidden", "text/plain", null, ka);
+            }
+            var subClean, subRelWin = decodeAndValidateUriPath(subPath);
+            if(!subClean) return sendSimple(c, 403, "403 Forbidden", "text/plain", null, ka);
+            relWin = subRelWin;
+        }
+
+        var target = (#relWin > 0) ? io.joinpath(rootDir, relWin) : rootDir;
+        if(!isPathWithinRoot(rootDir, target)) {
+            return sendSimple(c, 403, "403 Forbidden", "text/plain", null, ka);
+        }
+
+        var indexFiles = (loc.index && #loc.index > 0) ? loc.index : (srv.index || { "index.html", "index.htm" });
+
+        if(io.exists(target) && !io.isDir(target)) {
+            resolvedFile = target;
+        } elseif(io.isDir(target)) {
+            for(i = 1; #indexFiles; 1) {
+                var cand = io.joinpath(target, indexFiles[i]);
+                if(isPathWithinRoot(rootDir, cand) && io.exists(cand) && !io.isDir(cand)) {
+                    resolvedFile = cand;
+                    break;
+                }
+            }
+            if(!resolvedFile && (loc.autoindex || srv.autoindex)) {
+                var html = buildAutoindexHtml(target, cleanPath);
+                return sendSimple(c, 200, html, "text/html; charset=utf-8", loc.add_headers, ka);
+            }
+        } elseif(loc.try_files && #loc.try_files > 0) {
+            var tfParts = string.split(loc.try_files, " ");
+            for(ti = 1; #tfParts; 1) {
+                var tf = string.trim(tfParts[ti]);
+                if(#tf == 0) continue;
+                if(string.startWith(tf, "=")) {
+                    var code = tonumber(string.slice(tf, 2)) || 404;
+                    return sendSimple(c, code, tostring(code) ++ " " ++ getReason(code), "text/plain", null, ka);
+                }
+                var tfExpanded = replaceLiteral(tf, "$uri", cleanPath);
+                var tfClean, tfRelWin = decodeAndValidateUriPath(tfExpanded);
+                if(tfClean !== null) {
+                    var tfPath = (#tfRelWin > 0) ? io.joinpath(rootDir, tfRelWin) : rootDir;
+                    if(isPathWithinRoot(rootDir, tfPath)) {
+                        if(io.exists(tfPath) && !io.isDir(tfPath)) { resolvedFile = tfPath; break; }
+                        if(io.isDir(tfPath)) {
+                            for(ii = 1; #indexFiles; 1) {
+                                var ic = io.joinpath(tfPath, indexFiles[ii]);
+                                if(isPathWithinRoot(rootDir, ic) && io.exists(ic) && !io.isDir(ic)) { resolvedFile = ic; break; }
+                            }
+                            if(resolvedFile) break;
+                        }
+                    }
+                }
+            }
+        }
+
+        if(!resolvedFile) return sendSimple(c, 404, "404 Not Found", "text/plain", null, ka);
+        if(staticUriCacheCount >= MAX_URI_CACHE_ITEMS) {
+            staticUriCache = {};
+            staticUriCacheCount = 0;
+        }
+        staticUriCache[uriKey] = { file = resolvedFile, at = now };
+        staticUriCacheCount += 1;
+    }
+
+    var allowGz = (srv.gzip !== false) && (cfg.global.gzip !== false);
+    var entry = readStaticEntry(resolvedFile, allowGz, cfg.global.gzip_comp_level || 5);
+    if(!entry) return sendSimple(c, 404, "404 Not Found", "text/plain", null, ka);
+
+    var inm = req.headers["if-none-match"];
+    var rng = req.headers["range"];
+    var ae = req.headers["accept-encoding"] || "";
+    var useGz = (entry.gzBody != null && string.indexOf(string.lower(ae), "gzip") != null && req.method != "HEAD");
+
+    // Ultra-fast zero-allocation open_file_cache wire path (preserves loc.add_headers!)
+    if(!inm && !rng && req.method == "GET") {
+        var w = getStaticWirePackets(entry, loc);
+        var pkt = useGz ? (ka ? w.gzKa : w.gzClose) : (ka ? w.ka : w.close);
+        c.send(pkt);
+        aBytesOut.add(#pkt);
+        recordStatus(200);
+        return 200, useGz ? #entry.gzBody : #entry.body;
+    }
+
+    var hdrs = {};
+    if(loc.add_headers) {
+        for(hk, hv in loc.add_headers) hdrs[hk] = sanitizeHeaderValue(hv);
+    }
+    hdrs["Content-Type"] = entry.mime;
+    hdrs["ETag"] = entry.etag;
+    hdrs["Accept-Ranges"] = "bytes";
+    hdrs["Server"] = serverHeaderVal;
+
+    if(inm && inm == entry.etag) {
+        var head304 = aio.buildHttpResponseHead(304, "Not Modified", hdrs, 0, ka);
+        c.send(head304);
+        aBytesOut.add(#head304);
+        recordStatus(304);
+        return 304, 0;
+    }
+
+    if(rng && string.startWith(rng, "bytes=")) {
+        var rspec = string.slice(rng, 7);
+        var dash = string.indexOf(rspec, "-");
+        if(dash) {
+            var sStr = string.slice(rspec, 1, dash - 1);
+            var eStr = string.slice(rspec, dash + 1);
+            var rStart = (#sStr > 0) ? tonumber(sStr) : null;
+            var rEnd = (#eStr > 0) ? tonumber(eStr) : (entry.size - 1);
+            if(rStart === null && rEnd !== null) {
+                rStart = math.max(0, entry.size - rEnd);
+                rEnd = entry.size - 1;
+            }
+            if(rStart !== null && rStart >= 0 && rStart < entry.size && rEnd !== null && rEnd >= rStart) {
+                if(rEnd >= entry.size) rEnd = entry.size - 1;
+                var sliceBody = string.slice(entry.body, rStart + 1, rEnd + 1);
+                hdrs["Content-Range"] = "bytes " ++ rStart ++ "-" ++ rEnd ++ "/" ++ entry.size;
+                var head206 = aio.buildHttpResponseHead(206, "Partial Content", hdrs, #sliceBody, ka);
+                if(req.method == "HEAD") c.send(head206);
+                else c.send(head206, sliceBody);
+                aBytesOut.add(#head206 + (req.method == "HEAD" ? 0 : #sliceBody));
+                recordStatus(206);
+                return 206, #sliceBody;
+            }
+        }
+        hdrs["Content-Range"] = "bytes */" ++ entry.size;
+        return sendSimple(c, 416, "416 Range Not Satisfiable", "text/plain", hdrs, ka);
+    }
+
+    var outBody = useGz ? entry.gzBody : entry.body;
+    if(useGz) {
+        hdrs["Content-Encoding"] = "gzip";
+        hdrs["Vary"] = "Accept-Encoding";
+    }
+    var head200 = aio.buildHttpResponseHead(200, "OK", hdrs, #outBody, ka);
+    if(req.method == "HEAD") {
+        c.send(head200);
+        aBytesOut.add(#head200);
+        recordStatus(200);
+        return 200, 0;
+    }
+    c.send(head200, outBody);
+    aBytesOut.add(#head200 + #outBody);
+    recordStatus(200);
+    return 200, #outBody;
+};
+
+var readChunkedBody = function(conn, initBuf, maxBytes) {
+    var buf = initBuf || "";
+    var out = {};
+    var totalLen = 0;
+    while(true) {
+        var crlf = string.indexOf(buf, '\r\n');
+        while(!crlf) {
+            if(#buf > 8192) return "", buf, false, "bad_chunk";
+            var d = conn.recv(8192);
+            if(!d) return string.join(out, ""), buf, false, "eof";
+            buf = buf ++ d;
+            crlf = string.indexOf(buf, '\r\n');
+        }
+        var szLine = string.slice(buf, 1, crlf - 1);
+        var semi = string.indexOf(szLine, ";");
+        if(semi) szLine = string.slice(szLine, 1, semi - 1);
+        var szTrim = string.trim(szLine);
+        if(#szTrim == 0 || !string.match(szTrim, "^[0-9A-Fa-f]+$")) {
+            return string.join(out, ""), buf, false, "bad_chunk";
+        }
+        var chunkLen = tonumber(szTrim, 16);
+        if(chunkLen === null || chunkLen < 0) return string.join(out, ""), buf, false, "bad_chunk";
+        if(maxBytes && maxBytes > 0 && (totalLen + chunkLen) > maxBytes) {
+            return "", buf, false, "too_large";
+        }
+        buf = string.slice(buf, crlf + 2);
+        if(chunkLen == 0) {
+            // Consume trailing headers or final CRLF
+            while(true) {
+                var endIdx = string.indexOf(buf, '\r\n');
+                if(endIdx == 1) {
+                    buf = string.slice(buf, 3);
+                    return string.join(out, ""), buf, true, null;
+                } elseif(endIdx && endIdx > 1) {
+                    buf = string.slice(buf, endIdx + 2);
+                } else {
+                    if(#buf > 8192) return string.join(out, ""), buf, false, "bad_trailer";
+                    var d = conn.recv(4096);
+                    if(!d) return string.join(out, ""), buf, true, null;
+                    buf = buf ++ d;
+                }
+            }
+        }
+        while(#buf < chunkLen + 2) {
+            var d = conn.recv(16384);
+            if(!d) return string.join(out, ""), buf, false, "eof";
+            buf = buf ++ d;
+        }
+        if(string.slice(buf, chunkLen + 1, chunkLen + 2) != '\r\n') {
+            return string.join(out, ""), buf, false, "bad_chunk";
+        }
+        table.push(out, string.slice(buf, 1, chunkLen));
+        totalLen += chunkLen;
+        buf = string.slice(buf, chunkLen + 3);
+    }
+};
+
+var tunnelBidirectional = function(c1, c2) {
+    var closed = false;
+    aio.spawn(function() {
+        while(!closed) {
+            var d = c1.recv(16384);
+            if(!d) break;
+            var s = c2.send(d);
+            if(!s || s < 0) break;
+            aBytesIn.add(#d);
+        }
+        closed = true;
+        c2.close();
+    });
+    while(!closed) {
+        var d = c2.recv(16384);
+        if(!d) break;
+        var s = c1.send(d);
+        if(!s || s < 0) break;
+        aBytesOut.add(#d);
+    }
+    closed = true;
+    c1.close();
+    c2.close();
+};
+
+var expandVar = function(tpl, req, remoteIp, scheme) {
+    var s = tostring(tpl || "");
+    if(s == "$remote_addr") return remoteIp;
+    if(s == "$host") return sanitizeHeaderValue(req.headers["host"] || "");
+    if(s == "$scheme") return scheme;
+    if(s == "$request_uri") return sanitizeHeaderValue(req.uri || "/");
+    if(s == "$http_upgrade") return sanitizeHeaderValue(req.headers["upgrade"] || "");
+    if(s == "$proxy_add_x_forwarded_for") {
+        var xff = req.headers["x-forwarded-for"];
+        return (xff && #xff > 0) ? (sanitizeHeaderValue(xff) ++ ", " ++ remoteIp) : remoteIp;
+    }
+    return sanitizeHeaderValue(s);
+};
+
+var parseSingleTarget = function(proxyPass) {
+    var s = string.trim(proxyPass || "");
+    var low = string.lower(s);
+    var isTls = false;
+    if(string.startWith(low, "https://")) {
+        isTls = true;
+        s = string.slice(s, 9);
+    } elseif(string.startWith(low, "http://")) {
+        s = string.slice(s, 8);
+    }
+    var sl = string.indexOf(s, "/");
+    var hostPort = sl ? string.slice(s, 1, sl - 1) : s;
+    var uriPrefix = sl ? string.slice(s, sl) : null;
+    var colon = string.lastIndexOf(hostPort, ":");
+    if(colon) {
+        return string.slice(hostPort, 1, colon - 1), (tonumber(string.slice(hostPort, colon + 1)) || (isTls ? 443 : 80)), isTls, uriPrefix;
+    }
+    return hostPort, (isTls ? 443 : 80), isTls, uriPrefix;
+};
+
+var rewriteProxyUri = function(loc, reqUri, uriPrefix) {
+    var u = reqUri || "/";
+    if(!uriPrefix || #uriPrefix == 0) return u;
+    var mt = loc.match_type || "prefix";
+    if(mt != "prefix" && mt != "prefix_stop" && mt != "exact") return u;
+    var qPos = string.indexOf(u, "?");
+    var pathPart = qPos ? string.slice(u, 1, qPos - 1) : u;
+    var queryPart = qPos ? string.slice(u, qPos) : "";
+    var lpath = loc.path || "/";
+    if(string.startWith(pathPart, lpath)) {
+        var tail = string.slice(pathPart, #lpath + 1);
+        if(string.endWith(uriPrefix, "/") && string.startWith(tail, "/")) {
+            tail = string.slice(tail, 2);
+        }
+        var joined = uriPrefix ++ tail;
+        if(#joined == 0) joined = "/";
+        return joined ++ queryPart;
+    }
+    return u;
+};
+
+var invokeFallback = function(c, upDef, ka) {
+    if(upDef && upDef.fallback && upDef.fallback.enabled) {
+        var fb = upDef.fallback;
+        return sendSimple(c, tonumber(fb.status) || 503, fb.body || "Service Unavailable", fb.content_type || "text/plain; charset=utf-8", { ["X-DitNginx-Failover"] = "fallback" }, ka);
+    }
+    return sendSimple(c, 502, "502 Bad Gateway", "text/plain", null, ka);
+};
+
+var handleProxy = function(c, srv, loc, req, reqBody, remoteIp, scheme, ka) {
+    var cacheTtl = tonumber(loc.cache_ttl) || 0;
+    var cacheKey = (req.method == "GET" || req.method == "HEAD") ? (req.method ++ ":" ++ (req.headers["host"] || "") ++ ":" ++ (req.uri || "/")) : null;
+    if(cacheTtl > 0 && cacheKey) {
+        var pc = proxyCache[cacheKey];
+        if(pc && time.tick() < pc.exp) {
+            aCacheHits.add(1);
+            var h = table.clone(pc.hdrs);
+            h["X-Cache-Status"] = "HIT";
+            var outB = (req.method == "HEAD") ? "" : pc.body;
+            var head = buildHeadWithCookies(pc.code, getReason(pc.code), h, pc.setCookies, #pc.body, ka);
+            c.send(head, outB);
+            aBytesOut.add(#head + #outB);
+            recordStatus(pc.code);
+            return pc.code, #outB;
+        }
+    }
+
+    var upName = loc.proxy_upstream;
+    var directHost, directPort, directTls, proxyUriPrefix;
+    if(loc.proxy_pass && #loc.proxy_pass > 0) {
+        var hpHost, hpPort, hpTls, hpPrefix = parseSingleTarget(loc.proxy_pass);
+        proxyUriPrefix = hpPrefix;
+        if(!upName || #upName == 0) {
+            if(string.indexOf(loc.proxy_pass, ":") && string.lastIndexOf(loc.proxy_pass, ":") > 6) {
+                directHost = hpHost; directPort = hpPort; directTls = hpTls;
+            } else {
+                upName = hpHost;
+            }
+        }
+    }
+
+    var forwardUri = rewriteProxyUri(loc, req.uri || "/", proxyUriPrefix);
+
+    // Strip hop-by-hop headers (prevents CL.TE / TE.CL request smuggling to backend)
+    var upHdrs = {};
+    for(hk, hv in req.headers) {
+        var lk = string.lower(hk);
+        if(!HOP_BY_HOP_REQ[lk]) {
+            upHdrs[hk] = sanitizeHeaderValue(hv);
+        }
+    }
+    if(req.isUpgrade) {
+        upHdrs["Connection"] = "Upgrade";
+        upHdrs["Upgrade"] = sanitizeHeaderValue(req.headers["upgrade"] || "websocket");
+    } else {
+        upHdrs["Connection"] = "keep-alive";
+    }
+    if(loc.proxy_headers) {
+        for(hk, hv in loc.proxy_headers) {
+            var lk = string.lower(hk);
+            if(lk != "transfer-encoding" && lk != "content-length") {
+                upHdrs[lk] = expandVar(hv, req, remoteIp, scheme);
+            }
+        }
+    }
+
+    var maxTries = 1;
+    var upDef = null;
+    if(upName && #upName > 0 && router.upstreams[upName]) {
+        upDef = router.upstreams[upName].def;
+        maxTries = math.max(1, #(router.upstreams[upName].nodes || {}));
+    }
+
+    var nextStatuses = {};
+    if(upDef && upDef.proxy_next_upstream) {
+        for(ni = 1; #upDef.proxy_next_upstream; 1) {
+            var tok = upDef.proxy_next_upstream[ni];
+            if(string.startWith(tok, "http_")) nextStatuses[tonumber(string.slice(tok, 6))] = true;
+        }
+    } else {
+        nextStatuses[502] = true; nextStatuses[503] = true; nextStatuses[504] = true;
+    }
+
+    var tried = {};
+    for(attempt = 1; maxTries; 1) {
+        var node = null;
+        var host, port, useTls = directHost, directPort, directTls;
+        if(!directHost) {
+            var selErr;
+            node, selErr, upDef = router.selectNode(upName, remoteIp, tried);
+            if(!node) return invokeFallback(c, upDef, ka);
+            tried[node.idx] = true;
+            host = node.host;
+            port = node.port;
+            useTls = false;
+        }
+
+        if(node) router.acquireNode(node);
+
+        var keepMax = (upDef && upDef.keepalive !== null) ? tonumber(upDef.keepalive) : 16;
+        var upConn = (!useTls && !req.isUpgrade) ? getPooledConn(host, port) : null;
+        var fromPool = (upConn != null);
+        if(!upConn) {
+            upConn = aio.connect(host, port);
+            if(upConn && useTls) {
+                var tok = upConn.startTls({ server = false, verify = false, serverName = host });
+                if(!tok) { upConn.close(); upConn = null; }
+            }
+        }
+
+        if(!upConn) {
+            if(node) { router.releaseNode(node); router.recordFailure(upName, node); }
+            aFailover.add(1);
+            continue;
+        }
+
+        var reqHead = aio.buildHttpRequestHead(req.method, forwardUri, upHdrs, null, host ++ ":" ++ port, #reqBody, !req.isUpgrade, null);
+        var sentOk = upConn.send(reqHead, reqBody);
+        if(!sentOk || sentOk <= 0) {
+            upConn.close();
+            if(fromPool) {
+                upConn = aio.connect(host, port);
+                if(upConn) {
+                    fromPool = false;
+                    sentOk = upConn.send(reqHead, reqBody);
+                }
+            }
+            if(!upConn || !sentOk || sentOk <= 0) {
+                if(upConn) upConn.close();
+                if(node) { router.releaseNode(node); router.recordFailure(upName, node); }
+                aFailover.add(1);
+                continue;
+            }
+        }
+
+        var rbuf = "";
+        var rcode, rreason, rhdrs, rboff, rcl, rchunked, rka, rsetCookies;
+        var hdrTooBig = false;
+        while(true) {
+            var d = upConn.recv(16384);
+            if(!d) {
+                if(fromPool) {
+                    upConn.close();
+                    upConn = aio.connect(host, port);
+                    if(upConn) {
+                        fromPool = false; rbuf = "";
+                        upConn.send(reqHead, reqBody);
+                        continue;
+                    }
+                }
+                break;
+            }
+            rbuf = rbuf ++ d;
+            rcode, rreason, rhdrs, rboff, rcl, rchunked, rka, rsetCookies = aio.parseHttpResponse(rbuf);
+            if(rcode != null) break;
+            if(#rbuf > MAX_UPSTREAM_HEADER_BYTES) {
+                hdrTooBig = true;
+                break;
+            }
+        }
+
+        if(rcode == null || hdrTooBig) {
+            upConn.close();
+            if(node) { router.releaseNode(node); router.recordFailure(upName, node); }
+            aFailover.add(1);
+            continue;
+        }
+
+        if(rcode == 101) {
+            var respHead101 = string.slice(rbuf, 1, rboff - 1);
+            c.send(respHead101);
+            if(#rbuf >= rboff) c.send(string.slice(rbuf, rboff));
+            if(node) router.recordSuccess(upName, node);
+            tunnelBidirectional(c, upConn);
+            if(node) router.releaseNode(node);
+            recordStatus(101);
+            return 101, 0;
+        }
+
+        // Check retryable status BEFORE streaming body if we have remaining attempts
+        if(nextStatuses[rcode] && attempt < maxTries) {
+            upConn.close();
+            if(node) { router.releaseNode(node); router.recordFailure(upName, node); }
+            aFailover.add(1);
+            continue;
+        }
+
+        var outHdrs = {};
+        if(rhdrs) {
+            for(hk, hv in rhdrs) {
+                var lk = string.lower(hk);
+                if(!HOP_BY_HOP_RESP[lk]) outHdrs[hk] = sanitizeHeaderValue(hv);
+            }
+        }
+        if(loc.add_headers) {
+            for(hk, hv in loc.add_headers) outHdrs[hk] = sanitizeHeaderValue(hv);
+        }
+        if(node) outHdrs["X-Upstream-Addr"] = host ++ ":" ++ tostring(port);
+        outHdrs["Server"] = serverHeaderVal;
+
+        var bodySlice = (#rbuf >= rboff) ? string.slice(rbuf, rboff) : "";
+
+        // Streaming path for large fixed-length upstream responses (> 2 MB) to prevent OOM
+        if(req.method != "HEAD" && !rchunked && rcl !== null && rcl > STREAM_THRESHOLD_BYTES && cacheTtl <= 0) {
+            var streamHead = buildHeadWithCookies(rcode, rreason || getReason(rcode), outHdrs, rsetCookies, rcl, ka);
+            var remaining = rcl;
+            var initChunk = (#bodySlice > remaining) ? string.slice(bodySlice, 1, remaining) : bodySlice;
+            c.send(streamHead, initChunk);
+            var sentBody = #initChunk;
+            remaining -= sentBody;
+            var streamOk = true;
+            while(remaining > 0) {
+                var d = upConn.recv(math.min(65536, remaining));
+                if(!d) { streamOk = false; break; }
+                var take = (#d > remaining) ? string.slice(d, 1, remaining) : d;
+                var ws = c.send(take);
+                if(!ws || ws <= 0) { streamOk = false; break; }
+                sentBody += #take;
+                remaining -= #take;
+            }
+            if(streamOk && rka && !useTls) putPooledConn(host, port, upConn, keepMax);
+            else upConn.close();
+            if(node) {
+                router.releaseNode(node);
+                if(rcode >= 500 || !streamOk) router.recordFailure(upName, node);
+                else router.recordSuccess(upName, node);
+            }
+            aBytesOut.add(#streamHead + sentBody);
+            recordStatus(rcode);
+            return rcode, sentBody;
+        }
+
+        var respBody = "";
+        if(req.method == "HEAD" || rcode == 204 || rcode == 304) {
+            respBody = "";
+        } elseif(rchunked) {
+            var decoded, _, chOk = readChunkedBody(upConn, bodySlice, 64 * 1024 * 1024);
+            respBody = decoded;
+            if(!chOk) rka = false;
+        } elseif(rcl !== null) {
+            while(#bodySlice < rcl) {
+                var d = upConn.recv(32768);
+                if(!d) { rka = false; break; }
+                bodySlice = bodySlice ++ d;
+            }
+            respBody = (#bodySlice >= rcl) ? string.slice(bodySlice, 1, rcl) : bodySlice;
+        } else {
+            var maxUnbounded = 32 * 1024 * 1024;
+            while(#bodySlice < maxUnbounded) {
+                var d = upConn.recv(32768);
+                if(!d) break;
+                bodySlice = bodySlice ++ d;
+            }
+            respBody = bodySlice;
+            rka = false;
+        }
+
+        if(rka && !useTls) putPooledConn(host, port, upConn, keepMax);
+        else upConn.close();
+        if(node) router.releaseNode(node);
+
+        if(node) {
+            if(rcode >= 500) router.recordFailure(upName, node);
+            else router.recordSuccess(upName, node);
+        }
+
+        if(cacheTtl > 0 && cacheKey && rcode == 200 && #respBody <= 1048576) {
+            outHdrs["X-Cache-Status"] = "MISS";
+            if(proxyCacheCount >= MAX_PROXY_CACHE_ITEMS) {
+                var nowT = time.tick();
+                var nextPc = {};
+                var keptPc = 0;
+                for(pk, pv in proxyCache) {
+                    if(nowT < pv.exp && keptPc < (MAX_PROXY_CACHE_ITEMS / 2)) {
+                        nextPc[pk] = pv;
+                        keptPc += 1;
+                    }
+                }
+                proxyCache = nextPc;
+                proxyCacheCount = keptPc;
+            }
+            if(!proxyCache[cacheKey]) proxyCacheCount += 1;
+            proxyCache[cacheKey] = {
+                code = rcode;
+                hdrs = table.clone(outHdrs);
+                setCookies = rsetCookies;
+                body = respBody;
+                exp = time.tick() + cacheTtl * 1000;
+            };
+        }
+
+        var ae = req.headers["accept-encoding"] || "";
+        var allowGz = (srv.gzip !== false) && (cfg.global.gzip !== false);
+        if(allowGz && !outHdrs["content-encoding"] && #respBody >= (cfg.global.gzip_min_length || 256) &&
+           string.indexOf(string.lower(ae), "gzip") != null &&
+           isGzipMime(outHdrs["content-type"] || "text/plain", cfg.global.gzip_types)) {
+            var gz = zlib.gzCompress(respBody, cfg.global.gzip_comp_level || 5);
+            if(gz && #gz < #respBody) {
+                respBody = gz;
+                outHdrs["content-encoding"] = "gzip";
+                outHdrs["vary"] = "Accept-Encoding";
+            }
+        }
+
+        var outHead = buildHeadWithCookies(rcode, rreason || getReason(rcode), outHdrs, rsetCookies, #respBody, ka);
+        if(req.method == "HEAD") c.send(outHead);
+        else c.send(outHead, respBody);
+        aBytesOut.add(#outHead + (req.method == "HEAD" ? 0 : #respBody));
+        recordStatus(rcode);
+        return rcode, #respBody;
+    }
+
+    return invokeFallback(c, upDef, ka);
+};
+
+var handleStubStatus = function(c, req, ka) {
+    var accept = req.headers["accept"] || "";
+    var isJson = (string.indexOf(req.query || "", "json") != null) || (string.indexOf(accept, "application/json") != null);
+    var act = aConnActive.get();
+    var acc = aConnAccepted.get();
+    var reqs = aReqTotal.get();
+    var rAct = aReqActive.get();
+    var waiting = math.max(0, act - rAct);
+    if(isJson) {
+        var j = JSON.stringify({
+            active_connections = act;
+            accepted = acc;
+            handled = acc;
+            requests = reqs;
+            reading = rAct;
+            writing = rAct;
+            waiting = waiting;
+        });
+        return sendSimple(c, 200, j, "application/json; charset=utf-8", null, ka);
+    }
+    var txt = "Active connections: " ++ act ++ ' \nserver accepts handled requests\n ' ++ acc ++ " " ++ acc ++ " " ++ reqs ++ ' \nReading: ' ++ rAct ++ " Writing: " ++ rAct ++ " Waiting: " ++ waiting ++ ' \n';
+    return sendSimple(c, 200, txt, "text/plain; charset=utf-8", null, ka);
+};
+
+var cleanupConn = function(c, remoteIp, cid) {
+    activeConns[cid] = null;
+    var rem = (ipConns[remoteIp] || 1) - 1;
+    if(rem <= 0) ipConns[remoteIp] = null;
+    else ipConns[remoteIp] = rem;
+    aConnActive.add(-1);
+    c.close();
+};
+
+var handleConnection = function(c) {
+    aConnAccepted.add(1);
+    aConnActive.add(1);
+    var remoteIp = c.remoteAddr() || "0.0.0.0";
+    ipConns[remoteIp] = (ipConns[remoteIp] || 0) + 1;
+    connSeq += 1;
+    var cid = connSeq;
+    var connTrack = { conn = c, lastActive = time.tick(), inReq = false };
+    activeConns[cid] = connTrack;
+
+    var scheme = "http";
+    if(isSslPort) {
+        var peeked = c.peek(4096);
+        if(!peeked) {
+            cleanupConn(c, remoteIp, cid);
+            return;
+        }
+        var ch, chErr, needBytes = aio.parseClientHello(peeked);
+        if(!ch && chErr == "incomplete" && needBytes && needBytes > #peeked && needBytes <= 18432) {
+            peeked = c.peek(needBytes, true);
+            if(peeked) ch = aio.parseClientHello(peeked);
+        }
+        var sni = (ch && ch.sni) ? ch.sni : "";
+        var tlsCtx = pickTlsContextForSni(sni);
+        if(!tlsCtx) {
+            cleanupConn(c, remoteIp, cid);
+            return;
+        }
+        var tlsOk = c.acceptTls({ context = tlsCtx });
+        if(!tlsOk) {
+            cleanupConn(c, remoteIp, cid);
+            return;
+        }
+        scheme = "https";
+        connTrack.lastActive = time.tick();
+    }
+
+    var buf = "";
+    var reqCount = 0;
+    var maxReqs = (cfg.global && tonumber(cfg.global.keepalive_requests)) || 1000;
+    var maxBody = (cfg.global && tonumber(cfg.global.client_max_body_size)) || 10485760;
+
+    while(reqCount < maxReqs) {
+        var chunk = c.recv(16384);
+        if(!chunk) break;
+        connTrack.lastActive = time.tick();
+        aBytesIn.add(#chunk);
+        buf = buf ++ chunk;
+
+        while(true) {
+            var req, boff = aio.parseHttpRequest(buf);
+            if(req === null) {
+                if(#buf >= MAX_HEADER_BYTES) {
+                    sendSimple(c, 431, "431 Request Header Fields Too Large", "text/plain", null, false);
+                    cleanupConn(c, remoteIp, cid);
+                    return;
+                }
+                break;
+            }
+            if(req === false) {
+                sendSimple(c, 400, "400 Bad Request", "text/plain", null, false);
+                cleanupConn(c, remoteIp, cid);
+                return;
+            }
+            if(boff && boff > MAX_HEADER_BYTES) {
+                sendSimple(c, 431, "431 Request Header Fields Too Large", "text/plain", null, false);
+                cleanupConn(c, remoteIp, cid);
+                return;
+            }
+
+            // RFC 9112 §6.1 / §6.3 HTTP Request Smuggling Defense:
+            // Reject any message containing BOTH Transfer-Encoding and Content-Length,
+            // and reject unsupported/obfuscated Transfer-Encoding codings.
+            var rawTe = req.headers["transfer-encoding"];
+            var rawCl = req.headers["content-length"];
+            if(rawTe !== null && rawCl !== null) {
+                sendSimple(c, 400, "400 Bad Request (CL and TE conflict)", "text/plain", null, false);
+                cleanupConn(c, remoteIp, cid);
+                return;
+            }
+
+            var cl = req.contentLength || 0;
+            if(cl < 0) {
+                sendSimple(c, 400, "400 Bad Request", "text/plain", null, false);
+                cleanupConn(c, remoteIp, cid);
+                return;
+            }
+            if(cl > maxBody) {
+                sendSimple(c, 413, "413 Payload Too Large", "text/plain", null, false);
+                cleanupConn(c, remoteIp, cid);
+                return;
+            }
+
+            var reqBody = "";
+            if(rawTe !== null) {
+                var normTe = string.lower(string.trim(tostring(rawTe)));
+                if(normTe != "chunked") {
+                    sendSimple(c, 501, "501 Not Implemented (Unsupported Transfer-Encoding)", "text/plain", null, false);
+                    cleanupConn(c, remoteIp, cid);
+                    return;
+                }
+                var rest = (#buf >= boff) ? string.slice(buf, boff) : "";
+                var decoded, rem, chOk, chErr = readChunkedBody(c, rest, maxBody);
+                if(!chOk) {
+                    if(chErr == "too_large") {
+                        sendSimple(c, 413, "413 Payload Too Large", "text/plain", null, false);
+                    } else {
+                        sendSimple(c, 400, "400 Bad Request (Invalid Chunked Body)", "text/plain", null, false);
+                    }
+                    cleanupConn(c, remoteIp, cid);
+                    return;
+                }
+                reqBody = decoded;
+                buf = rem;
+            } else {
+                var endpos = boff + cl - 1;
+                while(#buf < endpos) {
+                    var more = c.recv(16384);
+                    if(!more) {
+                        cleanupConn(c, remoteIp, cid);
+                        return;
+                    }
+                    connTrack.lastActive = time.tick();
+                    aBytesIn.add(#more);
+                    buf = buf ++ more;
+                }
+                reqBody = (cl > 0) ? string.slice(buf, boff, endpos) : "";
+                buf = (#buf > endpos) ? string.slice(buf, endpos + 1) : "";
+            }
+
+            connTrack.inReq = true;
+            reqCount += 1;
+            aReqTotal.add(1);
+            aReqActive.add(1);
+            var tStart = time.tick();
+            var ka = req.keepAlive && (reqCount < maxReqs);
+
+            var srv = matchHost(req.headers["host"]);
+            var statusCode = 200;
+            var outBytes = 0;
+
+            if(!srv) {
+                statusCode, outBytes = sendSimple(c, 404, "No Virtual Server", "text/plain", null, ka);
+            } elseif(srv.http_redirect_https && !isSslPort) {
+                var safeHost = resolveSafeRedirectHost(srv, req.headers["host"]);
+                var hp = tonumber(srv.https_port) || 443;
+                var safeUri = sanitizeHeaderValue(req.uri || "/");
+                if(!string.startWith(safeUri, "/")) safeUri = "/" ++ safeUri;
+                var locUrl = "https://" ++ safeHost ++ (hp == 443 ? "" : (":" ++ hp)) ++ safeUri;
+                statusCode, outBytes = sendSimple(c, 301, "", "text/html", { ["Location"] = locUrl }, ka);
+            } elseif(srv.conn_limit && srv.conn_limit.enabled && (ipConns[remoteIp] || 0) > (tonumber(srv.conn_limit.max_conns) || 200)) {
+                aRateLim.add(1);
+                statusCode, outBytes = sendSimple(c, 503, "503 Connection Limit Exceeded", "text/plain", null, ka);
+            } else {
+                var loc = matchLocation(srv, req.path || "/");
+                if(loc && !checkIpAcl(loc, remoteIp)) {
+                    statusCode, outBytes = sendSimple(c, 403, "403 Forbidden", "text/plain", null, ka);
+                } elseif(!checkRateLimit(srv, loc, remoteIp)) {
+                    aRateLim.add(1);
+                    statusCode, outBytes = sendSimple(c, 429, "429 Too Many Requests", "text/plain", null, ka);
+                } elseif(loc && loc.auth_basic_user && #loc.auth_basic_user > 0) {
+                    var authHdr = req.headers["authorization"] || "";
+                    var authed = false;
+                    if(string.startWith(authHdr, "Basic ")) {
+                        var creds = base64.decode(string.slice(authHdr, 7));
+                        var expected = loc.auth_basic_user ++ ":" ++ (loc.auth_basic_pass || "");
+                        if(type(creds) == "string" && crypto && crypto.constEq) {
+                            authed = crypto.constEq(creds, expected);
+                        } elseif(type(creds) == "string") {
+                            authed = (creds == expected);
+                        }
+                    }
+                    if(!authed) {
+                        statusCode, outBytes = sendSimple(c, 401, "401 Unauthorized", "text/plain", { ["WWW-Authenticate"] = 'Basic realm="DitNginx"' }, ka);
+                    }
+                }
+
+                if(statusCode == 200) {
+                    if(loc && loc.rewrite && loc.rewrite.pattern && #loc.rewrite.pattern > 0) {
+                        var newUri = sanitizeHeaderValue(string.replace(req.path, loc.rewrite.pattern, loc.rewrite.replacement || ""));
+                        if(loc.rewrite.flag == "permanent" || loc.rewrite.flag == "redirect") {
+                            var rc = (loc.rewrite.flag == "permanent") ? 301 : 302;
+                            statusCode, outBytes = sendSimple(c, rc, "", "text/html", { ["Location"] = newUri }, ka);
+                            loc = null;
+                        } else {
+                            req.path = newUri;
+                        }
+                    }
+                    if(loc) {
+                        if(loc.type == "status") {
+                            statusCode, outBytes = handleStubStatus(c, req, ka);
+                        } elseif(loc.type == "return") {
+                            var rcode = tonumber(loc.return_code) || 200;
+                            var extra = (rcode == 301 || rcode == 302) ? { ["Location"] = sanitizeHeaderValue(loc.return_body || "/") } : null;
+                            statusCode, outBytes = sendSimple(c, rcode, (extra ? "" : (loc.return_body || "")), "text/plain; charset=utf-8", extra, ka);
+                        } elseif(loc.type == "proxy") {
+                            statusCode, outBytes = handleProxy(c, srv, loc, req, reqBody, remoteIp, scheme, ka);
+                        } else {
+                            statusCode, outBytes = handleStatic(c, srv, loc, req, ka);
+                        }
+                    }
+                }
+            }
+
+            connTrack.inReq = false;
+            connTrack.lastActive = time.tick();
+            aReqActive.add(-1);
+            var dtMs = time.tick() - tStart;
+            if(dtMs < 0) dtMs = 0;
+            aLatSum.add(dtMs * 1000);
+            aLatCnt.add(1);
+
+            logChan.trySend("A|" ++ remoteIp ++ ' "' ++ sanitizeHeaderValue(req.method || "GET") ++ " " ++ sanitizeHeaderValue(req.uri || "/") ++ '" ' ++ statusCode ++ " " ++ outBytes ++ " " ++ dtMs ++ "ms");
+
+            if(statusCode == 101) {
+                activeConns[cid] = null;
+                var rem101 = (ipConns[remoteIp] || 1) - 1;
+                if(rem101 <= 0) ipConns[remoteIp] = null;
+                else ipConns[remoteIp] = rem101;
+                aConnActive.add(-1);
+                return;
+            }
+            if(!ka) {
+                cleanupConn(c, remoteIp, cid);
+                return;
+            }
+        }
+    }
+
+    cleanupConn(c, remoteIp, cid);
+};
+
+aio.run(function() {
+    var workerAlive = true;
+    var kaTimeoutMs = math.max(5, (cfg.global && tonumber(cfg.global.keepalive_timeout)) || 65) * 1000;
+    aio.spawn(function() {
+        while(workerAlive) {
+            for(sl = 1; 10; 1) {
+                if(!workerAlive) return;
+                aio.sleep(200);
+            }
+            if(!workerAlive) return;
+            var now = time.tick();
+            for(cid, ct in activeConns) {
+                if(ct && !ct.inReq && (now - ct.lastActive) > kaTimeoutMs) {
+                    activeConns[cid] = null;
+                    ct.conn.close();
+                }
+            }
+        }
+    });
+
+    while(true) {
+        var c = WORKER_SRV.accept();
+        if(!c) {
+            workerAlive = false;
+            for(cid, ct in activeConns) {
+                if(ct && ct.conn) ct.conn.close();
+            }
+            activeConns = {};
+            break;
+        }
+        aio.spawn(handleConnection, c);
+    }
+});
+return 0;

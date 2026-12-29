@@ -1,0 +1,624 @@
+// Lossless nginx.conf AST Parser, Formatter & Runtime Compiler for DitNginx Visual Studio
+import JSON;
+import ditnginx.config;
+
+namespace ditnginx.nginx_ast;
+var io, string, table, math, time, JSON, type, tostring, tonumber, ditnginx =
+    ..io, ..string, ..table, ..math, ..time, ..JSON, ..type, ..tostring, ..tonumber, ..ditnginx;
+
+// Tokenize nginx.conf while preserving comments and quoted strings verbatim
+var tokenize = function(text) {
+    var tokens = {};
+    var n = #text;
+    var i = 1;
+    var line = 1;
+    while(i <= n) {
+        var c = string.slice(text, i, i);
+        if(c == '\n') {
+            line += 1;
+            i += 1;
+        } elseif(c == " " || c == '\t' || c == '\r') {
+            i += 1;
+        } elseif(c == "#") {
+            var startI = i;
+            while(i <= n && string.slice(text, i, i) != '\n') i += 1;
+            var rawC = string.trimRight(string.slice(text, startI, i - 1), '\r');
+            table.push(tokens, { kind = "comment", val = rawC, line = line });
+        } elseif(c == "{" || c == "}" || c == ";") {
+            table.push(tokens, { kind = c, val = c, line = line });
+            i += 1;
+        } elseif(c == '"' || c == "'") {
+            var q = c;
+            var startLine = line;
+            i += 1;
+            var parts = {};
+            while(i <= n) {
+                var ch = string.slice(text, i, i);
+                if(ch == '\\' && i < n) {
+                    i += 1;
+                    var nxt = string.slice(text, i, i);
+                    table.push(parts, nxt);
+                } elseif(ch == q) {
+                    i += 1;
+                    break;
+                } else {
+                    if(ch == '\n') line += 1;
+                    table.push(parts, ch);
+                }
+                i += 1;
+            }
+            table.push(tokens, { kind = "word", val = string.join(parts, ""), quoted = q, line = startLine });
+        } else {
+            var j = i;
+            while(j <= n) {
+                var ch = string.slice(text, j, j);
+                if(ch == " " || ch == '\t' || ch == '\r' || ch == '\n' || ch == "{" || ch == "}" || ch == ";" || ch == "#") break;
+                j += 1;
+            }
+            table.push(tokens, { kind = "word", val = string.slice(text, i, j - 1), quoted = null, line = line });
+            i = j;
+        }
+    }
+    return tokens;
+};
+
+var parseChildren;
+parseChildren = function(tokens, pos, n, idGen) {
+    var nodes = {};
+    while(pos <= n) {
+        var tk = tokens[pos];
+        if(tk.kind == "}") {
+            return nodes, pos + 1;
+        }
+        if(tk.kind == "comment") {
+            idGen.seq += 1;
+            table.push(nodes, {
+                id = "n" ++ tostring(idGen.seq);
+                type = "comment";
+                text = tk.val;
+                line = tk.line;
+            });
+            pos += 1;
+            continue;
+        }
+        if(tk.kind == ";") {
+            pos += 1;
+            continue;
+        }
+        // Collect directive/block words until `;` or `{`
+        var words = {};
+        var quotes = {};
+        var startLine = tk.line;
+        var isBlock = false;
+        while(pos <= n) {
+            var t = tokens[pos];
+            if(t.kind == ";") {
+                pos += 1;
+                break;
+            } elseif(t.kind == "{") {
+                isBlock = true;
+                pos += 1;
+                break;
+            } elseif(t.kind == "}") {
+                break;
+            } elseif(t.kind == "comment") {
+                pos += 1;
+            } else {
+                table.push(words, t.val);
+                table.push(quotes, t.quoted || "");
+                pos += 1;
+            }
+        }
+        if(#words > 0) {
+            idGen.seq += 1;
+            var nodeId = "n" ++ tostring(idGen.seq);
+            var name = words[1];
+            var args = {};
+            var argQuotes = {};
+            for(wi = 2; #words; 1) {
+                table.push(args, words[wi]);
+                table.push(argQuotes, quotes[wi] || "");
+            }
+            if(isBlock) {
+                var children;
+                children, pos = parseChildren(tokens, pos, n, idGen);
+                table.push(nodes, {
+                    id = nodeId;
+                    type = "block";
+                    name = name;
+                    args = args;
+                    argQuotes = argQuotes;
+                    children = children;
+                    line = startLine;
+                });
+            } else {
+                table.push(nodes, {
+                    id = nodeId;
+                    type = "directive";
+                    name = name;
+                    args = args;
+                    argQuotes = argQuotes;
+                    line = startLine;
+                });
+            }
+        }
+    }
+    return nodes, pos;
+};
+
+parse = function(confText) {
+    var tokens = tokenize(confText || "");
+    var idGen = { seq = 0 };
+    var children = parseChildren(tokens, 1, #tokens, idGen);
+    return {
+        id = "root";
+        type = "root";
+        name = "nginx.conf";
+        args = {};
+        children = children;
+    };
+};
+
+var needsQuote = function(s, forcedQuote) {
+    if(forcedQuote && #forcedQuote > 0) return forcedQuote;
+    if(!s || #s == 0) return '"';
+    for(i = 1; #s; 1) {
+        var ch = string.slice(s, i, i);
+        if(ch == " " || ch == '\t' || ch == ";" || ch == "{" || ch == "}" || ch == "#" || ch == '"') {
+            return '"';
+        }
+    }
+    return "";
+};
+
+var formatArg = function(val, forcedQuote) {
+    var s = tostring(val || "");
+    var q = needsQuote(s, forcedQuote);
+    if(q == '"') {
+        s = string.replace(s, '\\', '\\\\');
+        s = string.replace(s, '"', '\\"');
+        return '"' ++ s ++ '"';
+    } elseif(q == "'") {
+        s = string.replace(s, '\\', '\\\\');
+        s = string.replace(s, "'", "\\'");
+        return "'" ++ s ++ "'";
+    }
+    return s;
+};
+
+var serializeNodes;
+serializeNodes = function(nodes, indent, outLines) {
+    var pad = string.repeat(indent, "    ");
+    if(!nodes) return;
+    for(i = 1; #nodes; 1) {
+        var nd = nodes[i];
+        if(!nd) continue;
+        if(nd.type == "comment") {
+            table.push(outLines, pad ++ (nd.text || "#"));
+        } elseif(nd.type == "directive") {
+            var parts = { nd.name || "" };
+            var args = nd.args || {};
+            var aq = nd.argQuotes || {};
+            for(ai = 1; #args; 1) {
+                table.push(parts, formatArg(args[ai], aq[ai]));
+            }
+            table.push(outLines, pad ++ string.join(parts, " ") ++ ";");
+        } elseif(nd.type == "block") {
+            var parts = { nd.name || "" };
+            var args = nd.args || {};
+            var aq = nd.argQuotes || {};
+            for(ai = 1; #args; 1) {
+                table.push(parts, formatArg(args[ai], aq[ai]));
+            }
+            table.push(outLines, pad ++ string.join(parts, " ") ++ " {");
+            serializeNodes(nd.children || {}, indent + 1, outLines);
+            table.push(outLines, pad ++ "}");
+            if(indent == 0) table.push(outLines, "");
+        }
+    }
+};
+
+serialize = function(ast) {
+    var out = {};
+    serializeNodes((ast && ast.children) ? ast.children : {}, 0, out);
+    while(#out > 0 && out[#out] == "") table.remove(out);
+    return string.join(out, '\n') ++ '\n';
+};
+
+// Helper parsers for compiling AST -> DitNginx runtime config
+var parseSizeBytes = function(s) {
+    if(!s) return 0;
+    s = string.lower(string.trim(tostring(s)));
+    var num = tonumber(string.match(s, "^(%d+)"));
+    if(!num) return 0;
+    if(string.endWith(s, "g")) return num * 1024 * 1024 * 1024;
+    if(string.endWith(s, "m")) return num * 1024 * 1024;
+    if(string.endWith(s, "k")) return num * 1024;
+    return num;
+};
+
+var parseTimeMs = function(s) {
+    if(!s) return 0;
+    s = string.lower(string.trim(tostring(s)));
+    var num = tonumber(string.match(s, "^(%d+)"));
+    if(!num) return 0;
+    if(string.endWith(s, "ms")) return num;
+    if(string.endWith(s, "m")) return num * 60000;
+    if(string.endWith(s, "h")) return num * 3600000;
+    return num * 1000;
+};
+
+var parseHostPort = function(addr, defPort) {
+    var s = string.trim(addr || "");
+    s = string.replace(s, "^https?://", "");
+    var sl = string.indexOf(s, "/");
+    if(sl) s = string.slice(s, 1, sl - 1);
+    var col = string.lastIndexOf(s, ":");
+    if(col) {
+        var h = string.slice(s, 1, col - 1);
+        var p = tonumber(string.slice(s, col + 1));
+        return (#h > 0 ? h : "127.0.0.1"), (p || defPort || 80);
+    }
+    return (#s > 0 ? s : "127.0.0.1"), (defPort || 80);
+};
+
+// Compile lossless AST directly into DitNginx runtime config (preserving SSL certs, failover, health_check, limit_req, stream, map SNI)
+compileToRuntime = function(baseDir, ast, existingCfg) {
+    var cfg = existingCfg ? table.clone(existingCfg) : ditnginx.config.defaultConfig(baseDir);
+    var newHttpSrvs = {};
+    var newStreamSrvs = {};
+    var newUpstreams = {};
+    var certList = table.clone(cfg.ssl_certs || {});
+    var certByFiles = {};
+    for(ci = 1; #certList; 1) {
+        var c = certList[ci];
+        if(c.certFile && #c.certFile > 0) certByFiles[string.lower(c.certFile)] = c.id;
+    }
+
+    var ensureCertId = function(certFile, keyFile, domains) {
+        var k = string.lower(certFile || "");
+        if(certByFiles[k]) return certByFiles[k];
+        var cid = "cert_" ++ tostring(#certList + 1);
+        table.push(certList, {
+            id = cid;
+            name = "Cert (" ++ (domains && domains[1] ? domains[1] : cid) ++ ")";
+            domains = domains || { "_" };
+            certFile = certFile;
+            keyFile = keyFile || "";
+            alpn = "http/1.1";
+        });
+        certByFiles[k] = cid;
+        return cid;
+    };
+
+    var limitReqZones = {}; // zoneName -> rps
+    var limitConnZones = {};
+
+    var compileUpstream = function(blk, upType) {
+        var name = (blk.args && blk.args[1]) || ("upstream_" ++ tostring(#newUpstreams + 1));
+        var u = {
+            id = "up_" ++ name;
+            name = name;
+            type = upType;
+            lb = "round_robin";
+            hash_key = "$remote_addr";
+            keepalive = 32;
+            proxy_next_upstream = { "error", "timeout", "http_502", "http_503", "http_504" };
+            health_check = {
+                enabled = false;
+                protocol = (upType == "stream") ? "tcp" : "http";
+                path = "/health";
+                interval_ms = 3000;
+                timeout_ms = 1200;
+                fall = 2;
+                rise = 2;
+                expected_status = 200;
+            };
+            circuit_breaker = { enabled = false, error_threshold = 5, open_ms = 10000 };
+            fallback = { enabled = false, status = 503, content_type = "application/json; charset=utf-8", body = '{"error":"service_unavailable"}', backup_upstream = "" };
+            nodes = {};
+        };
+        var ch = blk.children || {};
+        for(i = 1; #ch; 1) {
+            var nd = ch[i];
+            if(nd.type == "comment" && nd.text) {
+                // Parse optional `# ditnginx_*` extension comments
+                var t = string.trim(string.slice(nd.text, 2));
+                if(string.startWith(t, "ditnginx_health_check")) {
+                    u.health_check.enabled = true;
+                    var pr = string.match(t, "protocol=([%a]+)"); if(pr) u.health_check.protocol = pr;
+                    var pa = string.match(t, "path=([^%s;]+)"); if(pa) u.health_check.path = pa;
+                    var iv = string.match(t, "interval=([^%s;]+)"); if(iv) u.health_check.interval_ms = parseTimeMs(iv);
+                    var fl = string.match(t, "fall=(%d+)"); if(fl) u.health_check.fall = tonumber(fl);
+                    var rs = string.match(t, "rise=(%d+)"); if(rs) u.health_check.rise = tonumber(rs);
+                } elseif(string.startWith(t, "ditnginx_circuit_breaker")) {
+                    u.circuit_breaker.enabled = true;
+                    var th = string.match(t, "threshold=(%d+)"); if(th) u.circuit_breaker.error_threshold = tonumber(th);
+                    var om = string.match(t, "open_ms=(%d+)"); if(om) u.circuit_breaker.open_ms = tonumber(om);
+                } elseif(string.startWith(t, "ditnginx_fallback")) {
+                    u.fallback.enabled = true;
+                    var st = string.match(t, "status=(%d+)"); if(st) u.fallback.status = tonumber(st);
+                    var bd = string.match(t, 'body="([^"]*)"'); if(bd) u.fallback.body = bd;
+                }
+                continue;
+            }
+            if(nd.type != "directive") continue;
+            var nm = string.lower(nd.name || "");
+            var args = nd.args || {};
+            if(nm == "least_conn") u.lb = "least_conn";
+            elseif(nm == "ip_hash") u.lb = "ip_hash";
+            elseif(nm == "random") u.lb = "random";
+            elseif(nm == "hash") { u.lb = "hash_consistent"; u.hash_key = args[1] || "$remote_addr"; }
+            elseif(nm == "keepalive") u.keepalive = tonumber(args[1]) || 32;
+            elseif(nm == "health_check") {
+                u.health_check.enabled = true;
+                for(ai = 1; #args; 1) {
+                    var a = args[ai];
+                    if(string.startWith(a, "interval=")) u.health_check.interval_ms = parseTimeMs(string.slice(a, 10));
+                    elseif(string.startWith(a, "uri=") || string.startWith(a, "path=")) u.health_check.path = string.slice(a, string.indexOf(a, "=") + 1);
+                    elseif(string.startWith(a, "fails=") || string.startWith(a, "fall=")) u.health_check.fall = tonumber(string.slice(a, string.indexOf(a, "=") + 1)) || 2;
+                    elseif(string.startWith(a, "passes=") || string.startWith(a, "rise=")) u.health_check.rise = tonumber(string.slice(a, string.indexOf(a, "=") + 1)) || 2;
+                    elseif(string.startWith(a, "protocol=")) u.health_check.protocol = string.slice(a, 10);
+                }
+            } elseif(nm == "circuit_breaker") {
+                u.circuit_breaker.enabled = true;
+                for(ai = 1; #args; 1) {
+                    var a = args[ai];
+                    if(string.startWith(a, "threshold=")) u.circuit_breaker.error_threshold = tonumber(string.slice(a, 11)) || 5;
+                    elseif(string.startWith(a, "open=")) u.circuit_breaker.open_ms = parseTimeMs(string.slice(a, 6));
+                }
+            } elseif(nm == "failover_fallback") {
+                u.fallback.enabled = true;
+                if(args[1]) u.fallback.status = tonumber(args[1]) || 503;
+                if(args[2]) u.fallback.body = args[2];
+                if(args[3]) u.fallback.content_type = args[3];
+            } elseif(nm == "server" && args[1]) {
+                var h, p = parseHostPort(args[1], 80);
+                var node = { host = h, port = p, weight = 1, max_fails = 3, fail_timeout = 10, backup = false, down = false };
+                for(ai = 2; #args; 1) {
+                    var a = args[ai];
+                    if(a == "backup") node.backup = true;
+                    elseif(a == "down") node.down = true;
+                    elseif(string.startWith(a, "weight=")) node.weight = tonumber(string.slice(a, 8)) || 1;
+                    elseif(string.startWith(a, "max_fails=")) node.max_fails = tonumber(string.slice(a, 11)) || 3;
+                    elseif(string.startWith(a, "fail_timeout=")) node.fail_timeout = math.max(1, math.floor(parseTimeMs(string.slice(a, 14)) / 1000));
+                }
+                table.push(u.nodes, node);
+            }
+        }
+        return u;
+    };
+
+    var compileLocation = function(blk) {
+        var args = blk.args || {};
+        var matchType = "prefix";
+        var path = "/";
+        if(#args == 1) path = args[1];
+        elseif(#args >= 2) {
+            var m = args[1]; path = args[2];
+            if(m == "=") matchType = "exact";
+            elseif(m == "^~") matchType = "prefix_stop";
+            elseif(m == "~") matchType = "regex";
+            elseif(m == "~*") matchType = "regex_ci";
+        }
+        var loc = {
+            match_type = matchType, path = path, type = "static",
+            root = "", alias = "", index = { "index.html", "index.htm" }, try_files = "", autoindex = false,
+            proxy_pass = "", proxy_upstream = "", websocket = false,
+            proxy_connect_timeout_ms = 3000, proxy_read_timeout_ms = 30000,
+            proxy_headers = {}, add_headers = {}, allow_ips = {}, deny_ips = {},
+            return_code = 0, return_body = "", cache_ttl = 0, rate_limit_rps = 0
+        };
+        var ch = blk.children || {};
+        for(i = 1; #ch; 1) {
+            var nd = ch[i];
+            if(nd.type != "directive") continue;
+            var nm = string.lower(nd.name || "");
+            var da = nd.args || {};
+            if(nm == "root" && da[1]) loc.root = da[1];
+            elseif(nm == "alias" && da[1]) loc.alias = da[1];
+            elseif(nm == "index" && #da > 0) loc.index = da;
+            elseif(nm == "try_files" && #da > 0) loc.try_files = string.join(da, " ");
+            elseif(nm == "autoindex") loc.autoindex = (string.lower(da[1] || "") == "on");
+            elseif(nm == "stub_status") loc.type = "status";
+            elseif(nm == "proxy_pass" && da[1]) {
+                loc.type = "proxy";
+                loc.proxy_pass = da[1];
+                var tgt = string.replace(da[1], "^https?://", "");
+                var sl = string.indexOf(tgt, "/");
+                if(sl) tgt = string.slice(tgt, 1, sl - 1);
+                if(!string.indexOf(tgt, ":")) loc.proxy_upstream = tgt;
+            } elseif(nm == "proxy_set_header" && #da >= 2) {
+                loc.proxy_headers[da[1]] = da[2];
+                if(string.lower(da[1]) == "upgrade") loc.websocket = true;
+            } elseif(nm == "add_header" && #da >= 2) {
+                loc.add_headers[da[1]] = da[2];
+            } elseif(nm == "proxy_cache_valid" && #da >= 1) {
+                var tStr = da[#da];
+                loc.cache_ttl = math.max(1, math.floor(parseTimeMs(tStr) / 1000));
+            } elseif(nm == "return" && da[1]) {
+                loc.type = "return";
+                loc.return_code = tonumber(da[1]) || 200;
+                loc.return_body = da[2] || "";
+            } elseif(nm == "rewrite" && #da >= 2) {
+                loc.rewrite = { pattern = da[1], replacement = da[2], flag = da[3] || "last" };
+            } elseif(nm == "allow" && da[1]) {
+                table.push(loc.allow_ips, da[1]);
+            } elseif(nm == "deny" && da[1]) {
+                table.push(loc.deny_ips, da[1]);
+            } elseif(nm == "limit_req" && da[1]) {
+                var zn = string.match(da[1], "zone=([^%s]+)");
+                if(zn && limitReqZones[zn]) loc.rate_limit_rps = limitReqZones[zn];
+            }
+        }
+        return loc;
+    };
+
+    var rootCh = (ast && ast.children) ? ast.children : {};
+    for(i = 1; #rootCh; 1) {
+        var nd = rootCh[i];
+        var nm = string.lower(nd.name || "");
+        if(nd.type == "directive" && nm == "worker_processes" && nd.args[1]) {
+            cfg.global.worker_processes = nd.args[1];
+        } elseif(nd.type == "directive" && nm == "error_log" && nd.args[1]) {
+            cfg.global.error_log = nd.args[1];
+        } elseif(nd.type == "block" && nm == "events") {
+            for(ei = 1; #(nd.children || {}); 1) {
+                var ec = nd.children[ei];
+                if(ec.type == "directive" && string.lower(ec.name || "") == "worker_connections" && ec.args[1]) {
+                    cfg.global.worker_connections = tonumber(ec.args[1]) || 4096;
+                }
+            }
+        } elseif(nd.type == "block" && nm == "http") {
+            var hch = nd.children || {};
+            for(hi = 1; #hch; 1) {
+                var h = hch[hi];
+                var hnm = string.lower(h.name || "");
+                if(h.type == "directive") {
+                    if(hnm == "gzip") cfg.global.gzip = (string.lower(h.args[1] || "") == "on");
+                    elseif(hnm == "gzip_min_length" && h.args[1]) cfg.global.gzip_min_length = parseSizeBytes(h.args[1]);
+                    elseif(hnm == "gzip_comp_level" && h.args[1]) cfg.global.gzip_comp_level = tonumber(h.args[1]) || 5;
+                    elseif(hnm == "gzip_types" && #h.args > 0) cfg.global.gzip_types = string.join(h.args, " ");
+                    elseif(hnm == "keepalive_timeout" && h.args[1]) cfg.global.keepalive_timeout = math.max(1, math.floor(parseTimeMs(h.args[1]) / 1000));
+                    elseif(hnm == "keepalive_requests" && h.args[1]) cfg.global.keepalive_requests = tonumber(h.args[1]) || 1000;
+                    elseif(hnm == "client_max_body_size" && h.args[1]) cfg.global.client_max_body_size = parseSizeBytes(h.args[1]);
+                    elseif(hnm == "access_log" && h.args[1] && h.args[1] != "off") cfg.global.access_log = h.args[1];
+                    elseif(hnm == "limit_req_zone") {
+                        var zLine = string.join(h.args || {}, " ");
+                        var zname = string.match(zLine, "zone=([^:%s]+)");
+                        var rnum = tonumber(string.match(zLine, "rate=(%d+)r/s"));
+                        var rm = tonumber(string.match(zLine, "rate=(%d+)r/m"));
+                        if(zname && (rnum || rm)) limitReqZones[zname] = rnum || math.max(1, math.floor(rm / 60));
+                    }
+                } elseif(h.type == "block" && hnm == "upstream") {
+                    table.push(newUpstreams, compileUpstream(h, "http"));
+                } elseif(h.type == "block" && hnm == "server") {
+                    var srv = {
+                        id = h.id || ("srv_http_" ++ (#newHttpSrvs + 1));
+                        name = "Server #" ++ (#newHttpSrvs + 1);
+                        enabled = true;
+                        listen_ip = "0.0.0.0"; listen_port = 8080; ssl = false; ssl_cert_id = "default";
+                        http_redirect_https = false; https_port = 8443;
+                        server_names = { "_" }; root = "html"; index = { "index.html", "index.htm" };
+                        autoindex = false; gzip = cfg.global.gzip;
+                        rate_limit = { enabled = false, rate_per_sec = 100, burst = 50 };
+                        conn_limit = { enabled = false, max_conns = 200 };
+                        cache = { enabled = true, ttl_sec = 30, max_bytes = 33554432 };
+                        locations = {};
+                    };
+                    var certF = ""; var keyF = "";
+                    for(si = 1; #(h.children || {}); 1) {
+                        var sc = h.children[si];
+                        var snm = string.lower(sc.name || "");
+                        if(sc.type == "directive") {
+                            var sa = sc.args || {};
+                            if(snm == "listen" && sa[1]) {
+                                var ip, p = parseHostPort(sa[1], 80);
+                                if(!string.indexOf(sa[1], ":")) { ip = "0.0.0.0"; p = tonumber(sa[1]) || 80; }
+                                srv.listen_ip = ip; srv.listen_port = p;
+                                for(ai = 2; #sa; 1) {
+                                    if(string.lower(sa[ai]) == "ssl") srv.ssl = true;
+                                }
+                            } elseif(snm == "server_name" && #sa > 0) {
+                                srv.server_names = sa;
+                                srv.name = sa[1] ++ ":" ++ tostring(srv.listen_port);
+                            } elseif(snm == "root" && sa[1]) srv.root = sa[1];
+                            elseif(snm == "index" && #sa > 0) srv.index = sa;
+                            elseif(snm == "autoindex") srv.autoindex = (string.lower(sa[1] || "") == "on");
+                            elseif(snm == "gzip") srv.gzip = (string.lower(sa[1] || "") == "on");
+                            elseif(snm == "ssl_certificate" && sa[1]) { certF = sa[1]; srv.ssl = true; }
+                            elseif(snm == "ssl_certificate_key" && sa[1]) keyF = sa[1];
+                            elseif(snm == "limit_req" && sa[1]) {
+                                var zn = string.match(sa[1], "zone=([^%s]+)");
+                                if(zn && limitReqZones[zn]) {
+                                    srv.rate_limit.enabled = true;
+                                    srv.rate_limit.rate_per_sec = limitReqZones[zn];
+                                }
+                                for(ai = 2; #sa; 1) {
+                                    var br = string.match(sa[ai], "burst=(%d+)");
+                                    if(br) srv.rate_limit.burst = tonumber(br);
+                                }
+                            }
+                        } elseif(sc.type == "block" && snm == "location") {
+                            table.push(srv.locations, compileLocation(sc));
+                        }
+                    }
+                    if(#certF > 0) srv.ssl_cert_id = ensureCertId(certF, keyF, srv.server_names);
+                    if(#srv.locations == 0) {
+                        table.push(srv.locations, { match_type = "prefix", path = "/", type = "static", root = srv.root, index = srv.index, autoindex = srv.autoindex });
+                    }
+                    table.push(newHttpSrvs, srv);
+                }
+            }
+        } elseif(nd.type == "block" && nm == "stream") {
+            var sniMaps = {}; // varName -> { { sni, upstream }, ... }
+            var sch = nd.children || {};
+            for(si = 1; #sch; 1) {
+                var s = sch[si];
+                var snm = string.lower(s.name || "");
+                if(s.type == "block" && snm == "upstream") {
+                    table.push(newUpstreams, compileUpstream(s, "stream"));
+                } elseif(s.type == "block" && snm == "map" && #(s.args || {}) >= 2) {
+                    var targetVar = s.args[2];
+                    var routes = {};
+                    for(mi = 1; #(s.children || {}); 1) {
+                        var mc = s.children[mi];
+                        if(mc.type == "directive" && mc.name && mc.args && mc.args[1]) {
+                            table.push(routes, { sni = mc.name, upstream = mc.args[1] });
+                        }
+                    }
+                    sniMaps[targetVar] = routes;
+                } elseif(s.type == "block" && snm == "server") {
+                    var ssrv = {
+                        id = s.id || ("stream_" ++ (#newStreamSrvs + 1));
+                        name = "Stream #" ++ (#newStreamSrvs + 1);
+                        enabled = true; listen_ip = "0.0.0.0"; listen_port = 9000;
+                        protocol = "tcp"; ssl = false; ssl_cert_id = "default";
+                        ssl_preread = false; proxy_upstream = ""; proxy_timeout_sec = 30;
+                        connect_timeout_ms = 2000; sni_routes = {};
+                    };
+                    var certF = ""; var keyF = "";
+                    for(bi = 1; #(s.children || {}); 1) {
+                        var bc = s.children[bi];
+                        if(bc.type != "directive") continue;
+                        var bnm = string.lower(bc.name || "");
+                        var ba = bc.args || {};
+                        if(bnm == "listen" && ba[1]) {
+                            var ip, p = parseHostPort(ba[1], 9000);
+                            if(!string.indexOf(ba[1], ":")) { ip = "0.0.0.0"; p = tonumber(ba[1]) || 9000; }
+                            ssrv.listen_ip = ip; ssrv.listen_port = p;
+                            for(ai = 2; #ba; 1) {
+                                var fl = string.lower(ba[ai]);
+                                if(fl == "udp") ssrv.protocol = "udp";
+                                elseif(fl == "ssl") ssrv.ssl = true;
+                            }
+                        } elseif(bnm == "ssl_preread") ssrv.ssl_preread = (string.lower(ba[1] || "") == "on");
+                        elseif(bnm == "ssl_certificate" && ba[1]) { certF = ba[1]; ssrv.ssl = true; }
+                        elseif(bnm == "ssl_certificate_key" && ba[1]) keyF = ba[1];
+                        elseif(bnm == "proxy_pass" && ba[1]) {
+                            if(sniMaps[ba[1]]) {
+                                ssrv.sni_routes = sniMaps[ba[1]];
+                                for(ri = 1; #ssrv.sni_routes; 1) {
+                                    if(ssrv.sni_routes[ri].sni == "default") ssrv.proxy_upstream = ssrv.sni_routes[ri].upstream;
+                                }
+                                if(#ssrv.proxy_upstream == 0 && #ssrv.sni_routes > 0) ssrv.proxy_upstream = ssrv.sni_routes[1].upstream;
+                            } else {
+                                ssrv.proxy_upstream = ba[1];
+                            }
+                        } elseif(bnm == "proxy_timeout" && ba[1]) ssrv.proxy_timeout_sec = math.max(1, math.floor(parseTimeMs(ba[1]) / 1000));
+                        elseif(bnm == "proxy_connect_timeout" && ba[1]) ssrv.connect_timeout_ms = parseTimeMs(ba[1]);
+                    }
+                    if(#certF > 0) ssrv.ssl_cert_id = ensureCertId(certF, keyF, { "stream_" ++ tostring(ssrv.listen_port) });
+                    ssrv.name = string.upper(ssrv.protocol) ++ " :" ++ tostring(ssrv.listen_port);
+                    table.push(newStreamSrvs, ssrv);
+                }
+            }
+        }
+    }
+
+    cfg.ssl_certs = certList;
+    cfg.upstreams = newUpstreams;
+    cfg.http_servers = newHttpSrvs;
+    cfg.stream_servers = newStreamSrvs;
+    return ditnginx.config.normalize(baseDir, cfg);
+};

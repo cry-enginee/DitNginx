@@ -1,0 +1,260 @@
+// DitNginx Active Async Health Checker & Circuit Breaker Coordinator
+import JSON;
+
+namespace ditnginx.health_checker;
+var string, table, math, time, JSON, aio, sync, tostring, tonumber =
+    ..string, ..table, ..math, ..time, ..JSON, ..aio, ..sync, ..tostring, ..tonumber;
+
+class HealthChecker {
+    ctor(cfg) {
+        this.cfg = cfg;
+        this.running = false;
+        this.state = {};
+        this.healthVerAtom = sync.atomic("ditnginx:health_ver", 0);
+        this.healthLenAtom = sync.atomic("ditnginx:health_len", 0);
+        this.healthLen0Atom = sync.atomic("ditnginx:health_len_0", 0);
+        this.healthLen1Atom = sync.atomic("ditnginx:health_len_1", 0);
+        this.healthBuf = sync.buffer("ditnginx:health_json", 262144);
+    };
+
+    initFromConfig = function(cfg) {
+        this.cfg = cfg;
+        var nextState = {};
+        if(cfg && cfg.upstreams) {
+            for(i = 1; #cfg.upstreams; 1) {
+                var u = cfg.upstreams[i];
+                var prevU = this.state[u.name];
+                var ust = {
+                    name = u.name;
+                    type = u.type || "http";
+                    lb = u.lb || "round_robin";
+                    circuitState = prevU ? prevU.circuitState : "CLOSED";
+                    circuitOpenUntil = prevU ? prevU.circuitOpenUntil : 0;
+                    nodes = {};
+                };
+                var nodes = u.nodes || {};
+                for(ni = 1; #nodes; 1) {
+                    var nd = nodes[ni];
+                    var prevN = (prevU && prevU.nodes) ? prevU.nodes[ni] : null;
+                    table.push(ust.nodes, {
+                        idx = ni;
+                        host = nd.host;
+                        port = tonumber(nd.port) || 80;
+                        weight = tonumber(nd.weight) || 1;
+                        backup = nd.backup ? true : false;
+                        down = nd.down ? true : false;
+                        manualDown = prevN ? (prevN.manualDown ? true : false) : false;
+                        activeHealthy = prevN ? (prevN.activeHealthy !== false) : true;
+                        fallCount = prevN ? (prevN.fallCount || 0) : 0;
+                        riseCount = prevN ? (prevN.riseCount || 0) : 0;
+                        latencyMs = prevN ? (prevN.latencyMs || 0) : 0;
+                        lastStatus = prevN ? (prevN.lastStatus || "UNKNOWN") : "UNKNOWN";
+                        lastCheckTick = prevN ? (prevN.lastCheckTick || 0) : 0;
+                        passiveDown = false;
+                        activeConns = 0;
+                    });
+                }
+                nextState[u.name] = ust;
+            }
+        }
+        this.state = nextState;
+        this.publish();
+    };
+
+    setNodeManualDown = function(upName, nodeIdx, isDown) {
+        var u = this.state[upName];
+        if(!u || !u.nodes[nodeIdx]) return false;
+        u.nodes[nodeIdx].manualDown = isDown ? true : false;
+        if(!isDown) {
+            u.nodes[nodeIdx].activeHealthy = true;
+            u.nodes[nodeIdx].fallCount = 0;
+            var keyPrefix = "ditnginx:u:" ++ upName ++ ":" ++ nodeIdx;
+            sync.atomic(keyPrefix ++ ":f", 0).set(0);
+            sync.atomic(keyPrefix ++ ":d", 0).set(0);
+            u.circuitState = "CLOSED";
+            sync.atomic("ditnginx:cb_err:" ++ upName, 0).set(0);
+            sync.atomic("ditnginx:cb_tripped:" ++ upName, 0).set(0);
+        }
+        this.publish();
+        return true;
+    };
+
+    publish = function() {
+        var now = time.tick();
+        for(upName, ust in this.state) {
+            var tripAtom = sync.atomic("ditnginx:cb_tripped:" ++ upName, 0);
+            var errAtom = sync.atomic("ditnginx:cb_err:" ++ upName, 0);
+            // Check if workers tripped circuit breaker
+            var uDef = null;
+            if(this.cfg && this.cfg.upstreams) {
+                for(i = 1; #this.cfg.upstreams; 1) {
+                    if(this.cfg.upstreams[i].name == upName) { uDef = this.cfg.upstreams[i]; break; }
+                }
+            }
+            var openMs = (uDef && uDef.circuit_breaker && tonumber(uDef.circuit_breaker.open_ms)) || 10000;
+            if(tripAtom.get() == 1 && ust.circuitState == "CLOSED") {
+                ust.circuitState = "OPEN";
+                ust.circuitOpenUntil = now + openMs;
+            }
+            if(ust.circuitState == "OPEN" && now >= ust.circuitOpenUntil) {
+                ust.circuitState = "HALF_OPEN";
+                tripAtom.set(0);
+                errAtom.set(0);
+            }
+            for(ni = 1; #ust.nodes; 1) {
+                var nd = ust.nodes[ni];
+                var keyPrefix = "ditnginx:u:" ++ upName ++ ":" ++ ni;
+                nd.activeConns = sync.atomic(keyPrefix ++ ":c", 0).get();
+                var downUntil = sync.atomic(keyPrefix ++ ":d", 0).get();
+                nd.passiveDown = (downUntil > 0 && now < downUntil);
+                if(ust.circuitState == "HALF_OPEN" && nd.activeHealthy && !nd.passiveDown && !nd.manualDown && !nd.down) {
+                    ust.circuitState = "CLOSED";
+                }
+            }
+        }
+        var HEALTH_SLOT_SIZE = 131072;
+        var jsonStr = JSON.stringify(this.state);
+        if(#jsonStr <= HEALTH_SLOT_SIZE) {
+            var nextVer = this.healthVerAtom.get() + 1;
+            var slot = nextVer % 2;
+            var off = (slot == 0) ? 1 : (1 + HEALTH_SLOT_SIZE);
+            this.healthBuf.write(off, jsonStr);
+            if(slot == 0) this.healthLen0Atom.set(#jsonStr);
+            else this.healthLen1Atom.set(#jsonStr);
+            this.healthLenAtom.set(#jsonStr);
+            this.healthVerAtom.set(nextVer);
+        }
+    };
+
+    probeNodeOnce = function(uDef, ndState) {
+        var hc = uDef.health_check || {};
+        var proto = hc.protocol || (uDef.type == "stream" ? "tcp" : "http");
+        var timeoutMs = math.max(200, tonumber(hc.timeout_ms) || 1500);
+        var t0 = time.tick();
+        var ok = false;
+        var detail = "";
+        var probeDone = false;
+        var cliRef = null;
+        aio.spawn(function() {
+            aio.sleep(timeoutMs);
+            if(!probeDone && cliRef) {
+                detail = "timeout";
+                cliRef.close();
+            }
+        });
+        var cli = aio.connect(ndState.host, ndState.port);
+        cliRef = cli;
+        if(!cli) {
+            probeDone = true;
+            detail = "connect failed";
+        } else {
+            if(proto == "http") {
+                var path = hc.path || "/";
+                var req = "GET " ++ path ++ ' HTTP/1.1\r\nHost: ' ++ ndState.host ++ ":" ++ ndState.port ++ '\r\nConnection: close\r\nUser-Agent: DitNginx-HC/2.0\r\n\r\n';
+                var sent = cli.send(req);
+                if(sent && sent > 0) {
+                    var resp = cli.recv(2048);
+                    if(resp && #resp > 0) {
+                        var code = aio.parseHttpResponse(resp);
+                        var expect = tonumber(hc.expected_status) || 200;
+                        if(code && (code == expect || (expect == 200 && code >= 200 && code < 400))) {
+                            ok = true;
+                            detail = "HTTP " ++ tostring(code);
+                        } else {
+                            detail = "HTTP " ++ tostring(code || 0);
+                        }
+                    } else {
+                        detail = "empty response";
+                    }
+                } else {
+                    detail = "send failed";
+                }
+            } elseif(proto == "tls") {
+                var tlsOk, tlsErr = cli.startTls({ server = false, verify = false, serverName = ndState.host });
+                if(tlsOk) {
+                    ok = true;
+                    detail = "TLS OK";
+                } else {
+                    detail = tostring(tlsErr || "tls failed");
+                }
+            } else {
+                ok = true;
+                detail = "TCP OK";
+            }
+            probeDone = true;
+            cli.close();
+        }
+        var lat = time.tick() - t0;
+        if(lat < 0) lat = 0;
+
+        ndState.latencyMs = lat;
+        ndState.lastStatus = detail;
+        ndState.lastCheckTick = time.tick();
+
+        var fallThresh = tonumber(hc.fall) || 2;
+        var riseThresh = tonumber(hc.rise) || 2;
+        if(ok) {
+            ndState.fallCount = 0;
+            ndState.riseCount = ndState.riseCount + 1;
+            if(!ndState.activeHealthy && ndState.riseCount >= riseThresh) {
+                ndState.activeHealthy = true;
+            }
+        } else {
+            ndState.riseCount = 0;
+            ndState.fallCount = ndState.fallCount + 1;
+            if(ndState.activeHealthy && ndState.fallCount >= fallThresh) {
+                ndState.activeHealthy = false;
+            }
+        }
+    };
+
+    start = function() {
+        if(this.running) return;
+        this.running = true;
+        var selfHc = this;
+        aio.spawn(function() {
+            var lastProbeAt = {};
+            while(selfHc.running) {
+                var now = time.tick();
+                var cfg = selfHc.cfg;
+                if(cfg && cfg.upstreams) {
+                    for(i = 1; #cfg.upstreams; 1) {
+                        var u = cfg.upstreams[i];
+                        var hc = u.health_check;
+                        if(hc && hc.enabled) {
+                            var interval = math.max(500, tonumber(hc.interval_ms) || 3000);
+                            var prev = lastProbeAt[u.name] || 0;
+                            if(now - prev >= interval) {
+                                lastProbeAt[u.name] = now;
+                                var ust = selfHc.state[u.name];
+                                if(ust && ust.nodes) {
+                                    for(ni = 1; #ust.nodes; 1) {
+                                        var nd = ust.nodes[ni];
+                                        if(!nd.down && !nd.manualDown) {
+                                            var uRef = u;
+                                            var ndRef = nd;
+                                            aio.spawn(function() {
+                                                selfHc.probeNodeOnce(uRef, ndRef);
+                                            });
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                selfHc.publish();
+                aio.sleep(500);
+            }
+        });
+    };
+
+    stop = function() {
+        this.running = false;
+    };
+
+    getSnapshot = function() {
+        this.publish();
+        return this.state;
+    };
+}

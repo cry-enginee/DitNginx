@@ -1,0 +1,292 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>DitNginx 2.0 — Windows IOCP High-Performance Gateway</title>
+  <link rel="stylesheet" href="/style.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <aside class="sidebar">
+      <div class="brand">
+        <div class="brand-logo">DN</div>
+        <div>
+          <div class="brand-title">DitNginx <span>2.0</span></div>
+          <div class="brand-sub">DIT IOCP + JIT Gateway</div>
+        </div>
+      </div>
+
+      <nav class="nav">
+        <button class="nav-item active" data-tab="studio">🧩 可视化 nginx.conf</button>
+        <button class="nav-item" data-tab="dashboard">📊 监控大盘</button>
+        <button class="nav-item" data-tab="http">🌐 HTTP 站点向导</button>
+        <button class="nav-item" data-tab="upstreams">🛡️ 负载均衡与容灾</button>
+        <button class="nav-item" data-tab="stream">⚡ Stream 四层转发</button>
+        <button class="nav-item" data-tab="ssl">🔐 SSL 证书中心</button>
+        <button class="nav-item" data-tab="nginxconf">📦 全局与快照回滚</button>
+        <button class="nav-item" data-tab="logs">📜 实时日志</button>
+      </nav>
+
+      <div class="sidebar-footer">
+        <div class="status-pill" id="sidebarStatusPill">
+          <span class="dot"></span>
+          <span id="sidebarStatusText">Checking...</span>
+        </div>
+        <div class="meta-line" id="sidebarBackend">Backend: IOCP / Schannel</div>
+      </div>
+    </aside>
+
+    <main class="main">
+      <header class="topbar">
+        <div>
+          <h1 id="pageTitle">可视化 nginx.conf 配置工坊</h1>
+          <div class="subtitle" id="pageSub">无损 AST 双向同步：左侧块结构树 + 中间可视化指令表单 + 右侧实时高亮 nginx.conf</div>
+        </div>
+        <div class="topbar-actions">
+          <button class="btn btn-ghost" onclick="validateCurrentConfig()">✓ 校验配置 (-t)</button>
+          <button class="btn btn-primary" onclick="saveCurrentActiveTab()">💾 保存并热重载</button>
+          <button class="btn btn-success" id="btnStart" onclick="startServer()">▶ 启动</button>
+          <button class="btn btn-danger" id="btnStop" onclick="stopServer()">■ 停止</button>
+        </div>
+      </header>
+
+      <div id="toast" class="toast hidden"></div>
+
+      <!-- TAB: VISUAL NGINX.CONF STUDIO -->
+      <section class="tab-panel active studio-panel" id="tab-studio">
+        <div class="studio-toolbar">
+          <div class="flex-gap" style="flex:1;min-width:280px">
+            <span class="muted">配置文件:</span>
+            <input id="studioConfPath" class="mono" style="flex:1;min-width:220px" value="conf/nginx.conf" />
+            <button class="btn btn-xs btn-ghost" onclick="studioOpenFile()">📂 打开文件</button>
+            <span class="badge badge-ok" id="studioDirtyBadge">已同步</span>
+          </div>
+          <div class="flex-gap">
+            <button class="btn btn-sm btn-primary" id="btnStudioVisual" onclick="studioSetViewMode('visual')">🧩 可视化编辑</button>
+            <button class="btn btn-sm btn-ghost" id="btnStudioTopo" onclick="studioSetViewMode('topology')">🗺️ 架构拓扑图</button>
+            <button class="btn btn-sm btn-ghost" onclick="studioValidateAst()">✓ 校验 (-t)</button>
+            <button class="btn btn-sm btn-ghost" onclick="studioDownloadConf()">⬇ 导出</button>
+            <button class="btn btn-sm btn-primary" onclick="studioSaveAndReload()">💾 保存 nginx.conf 并重载</button>
+          </div>
+        </div>
+
+        <div id="studioVisualGrid" class="studio-grid">
+          <div class="studio-pane studio-tree-pane">
+            <div class="studio-pane-head">
+              <b>结构树 (Blocks)</b>
+              <button class="btn btn-xs btn-ghost" onclick="studioLoadAst()">↻</button>
+            </div>
+            <div id="studioTree" class="studio-tree-body"></div>
+          </div>
+
+          <div class="studio-pane studio-inspector-pane">
+            <div id="studioInspector" class="studio-inspector-body"></div>
+          </div>
+
+          <div class="studio-pane studio-preview-pane">
+            <div class="studio-pane-head">
+              <b>实时 nginx.conf</b>
+              <div class="flex-gap">
+                <button class="btn btn-xs btn-primary hidden" id="btnStudioSyncVisual" onclick="studioSyncRawToVisual()">⬅ 同步到可视化</button>
+                <button class="btn btn-xs btn-ghost" id="btnStudioRawToggle" onclick="studioToggleRawEdit()">✏️ 直接编辑源码</button>
+              </div>
+            </div>
+            <div id="studioLiveCode" class="studio-code-view"></div>
+            <textarea id="studioRawTextarea" class="studio-raw-area hidden" spellcheck="false"></textarea>
+          </div>
+        </div>
+
+        <div id="studioTopologyWrap" class="card hidden" style="margin-top:12px">
+          <div class="card-head">
+            <h3>🗺️ nginx.conf 实时流量与容灾拓扑图（点击节点直接跳转可视化编辑）</h3>
+            <button class="btn btn-xs btn-ghost" onclick="studioRenderTopology()">刷新拓扑</button>
+          </div>
+          <svg id="studioTopoSvg" class="topo-svg" viewBox="0 0 1040 440"></svg>
+        </div>
+      </section>
+
+      <!-- TAB: DASHBOARD -->
+      <section class="tab-panel" id="tab-dashboard">
+        <div class="kpi-grid">
+          <div class="kpi-card">
+            <div class="kpi-label">实时 QPS</div>
+            <div class="kpi-value accent-cyan" id="kpiQps">0</div>
+            <div class="kpi-foot">总请求: <span id="kpiReqTotal">0</span></div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-label">活动连接 / 请求</div>
+            <div class="kpi-value" id="kpiConns">0 / 0</div>
+            <div class="kpi-foot">累计连接: <span id="kpiConnAcc">0</span></div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-label">吞吐带宽 (RX / TX)</div>
+            <div class="kpi-value accent-green" id="kpiBw">0 / 0</div>
+            <div class="kpi-foot">平均延迟: <span id="kpiLat">0 ms</span></div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-label">缓存命中 / 容灾重试</div>
+            <div class="kpi-value accent-amber" id="kpiFailover">0 / 0</div>
+            <div class="kpi-foot">熔断触发: <span id="kpiCircuit">0</span> · 限流: <span id="kpiRateLim">0</span></div>
+          </div>
+        </div>
+
+        <div class="two-col">
+          <div class="card">
+            <div class="card-head">
+              <h3>QPS 实时趋势 (60s)</h3>
+              <button class="btn btn-xs btn-ghost" onclick="resetMetrics()">清零计数</button>
+            </div>
+            <svg id="qpsChart" class="spark-svg" viewBox="0 0 600 160" preserveAspectRatio="none"></svg>
+          </div>
+          <div class="card">
+            <div class="card-head">
+              <h3>引擎状态与状态码分布</h3>
+              <span class="badge" id="badgeUptime">Uptime: 0s</span>
+            </div>
+            <div class="info-grid" id="engineInfoGrid"></div>
+            <div class="status-bars" id="statusBars"></div>
+          </div>
+        </div>
+
+        <div class="two-col">
+          <div class="card">
+            <div class="card-head">
+              <h3>监听端口与集群节点健康</h3>
+            </div>
+            <div id="dashHealthSummary"></div>
+          </div>
+          <div class="card">
+            <div class="card-head">
+              <h3>⚡ 内置 IOCP 性能压测工具</h3>
+            </div>
+            <div class="form-row">
+              <label>目标端口 <input type="number" id="benchPort" value="8080" /></label>
+              <label>并发协程 <input type="number" id="benchConc" value="16" /></label>
+              <label>每协程轮次 <input type="number" id="benchRounds" value="100" /></label>
+            </div>
+            <div class="mt-12 flex-gap">
+              <button class="btn btn-primary" onclick="runSelfBench()">开始压测</button>
+              <span id="benchResultText" class="mono muted">点击运行内网 HTTP/1.1 Keep-Alive Pipeline 压测</span>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB: HTTP SERVERS -->
+      <section class="tab-panel" id="tab-http">
+        <div class="card-head mb-12">
+          <h3>HTTP / HTTPS 虚拟主机</h3>
+          <button class="btn btn-primary" onclick="addHttpServer()">+ 新增虚拟主机</button>
+        </div>
+        <div id="httpServersList"></div>
+      </section>
+
+      <!-- TAB: UPSTREAMS & FAILOVER -->
+      <section class="tab-panel" id="tab-upstreams">
+        <div class="card-head mb-12">
+          <h3>Upstream 后端集群、健康检查与熔断容灾</h3>
+          <button class="btn btn-primary" onclick="addUpstream()">+ 新增后端集群</button>
+        </div>
+        <div id="upstreamsList"></div>
+      </section>
+
+      <!-- TAB: STREAM L4 -->
+      <section class="tab-panel" id="tab-stream">
+        <div class="card-head mb-12">
+          <h3>Stream 四层转发 (TCP / UDP / SSL 终结 / ssl_preread SNI 透传)</h3>
+          <button class="btn btn-primary" onclick="addStreamServer()">+ 新增 Stream 监听器</button>
+        </div>
+        <div id="streamServersList"></div>
+      </section>
+
+      <!-- TAB: SSL -->
+      <section class="tab-panel" id="tab-ssl">
+        <div class="two-col">
+          <div class="card">
+            <div class="card-head">
+              <h3>🔐 一键签发自签名 SSL 证书 (Windows CNG RSA-2048)</h3>
+            </div>
+            <div class="form-grid">
+              <label>证书 ID <input id="genCertId" value="site_cert" /></label>
+              <label>主域名 (CN) <input id="genCertCn" value="localhost" /></label>
+              <label>SAN 扩展域名 (逗号分隔) <input id="genCertSan" value="localhost,127.0.0.1,*.local" /></label>
+              <label>有效期 (天) <input type="number" id="genCertDays" value="3650" /></label>
+            </div>
+            <div class="mt-12">
+              <button class="btn btn-primary" onclick="generateSelfSignedCert()">✨ 一键生成并加载证书</button>
+            </div>
+          </div>
+          <div class="card">
+            <div class="card-head">
+              <h3>添加已有 PEM / PFX 证书</h3>
+            </div>
+            <div class="form-grid">
+              <label>证书 ID <input id="addCertId" placeholder="my_domain" /></label>
+              <label>绑定域名 (逗号分隔) <input id="addCertDomains" placeholder="example.com,*.example.com" /></label>
+              <label>Cert PEM / PFX 路径 <input id="addCertFile" placeholder="conf/certs/site.crt" /></label>
+              <label>Key PEM 路径 (或 PFX 密码) <input id="addKeyFile" placeholder="conf/certs/site.key" /></label>
+            </div>
+            <div class="mt-12">
+              <button class="btn btn-ghost" onclick="addCustomCert()">+ 添加证书配置</button>
+            </div>
+          </div>
+        </div>
+        <div class="card mt-16">
+          <div class="card-head"><h3>已配置 SSL 证书列表</h3></div>
+          <div id="certsList"></div>
+        </div>
+      </section>
+
+      <!-- TAB: NGINX.CONF & GLOBAL -->
+      <section class="tab-panel" id="tab-nginxconf">
+        <div class="card">
+          <div class="card-head"><h3>全局运行参数 (Global / Events / HTTP)</h3></div>
+          <div class="form-grid" id="globalSettingsForm"></div>
+        </div>
+
+        <div class="two-col mt-16">
+          <div class="card">
+            <div class="card-head">
+              <h3>nginx.conf 双向编辑器</h3>
+              <div class="flex-gap">
+                <button class="btn btn-xs btn-ghost" onclick="refreshNginxConf()">从当前配置生成</button>
+                <button class="btn btn-xs btn-primary" onclick="importNginxConfText()">导入并应用此 nginx.conf</button>
+              </div>
+            </div>
+            <textarea id="nginxConfEditor" class="code-area" spellcheck="false"></textarea>
+          </div>
+          <div class="card">
+            <div class="card-head">
+              <h3>配置快照与容灾回滚</h3>
+              <button class="btn btn-xs btn-ghost" onclick="loadSnapshots()">刷新快照</button>
+            </div>
+            <div id="snapshotsList"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB: LOGS -->
+      <section class="tab-panel" id="tab-logs">
+        <div class="card">
+          <div class="card-head">
+            <div class="flex-gap">
+              <button class="btn btn-sm btn-primary" id="btnLogAccess" onclick="switchLogType('access')">Access Log</button>
+              <button class="btn btn-sm btn-ghost" id="btnLogError" onclick="switchLogType('error')">Error Log</button>
+              <input id="logFilter" placeholder="过滤关键字 (如 502 /api/ STREAM)..." style="width:240px" oninput="renderLogs()" />
+            </div>
+            <div class="flex-gap">
+              <button class="btn btn-sm btn-ghost" onclick="fetchLogs()">刷新</button>
+              <button class="btn btn-sm btn-danger" onclick="clearLogs()">清空日志</button>
+            </div>
+          </div>
+          <pre id="logsView" class="log-box"></pre>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <script src="/nginx_studio.js"></script>
+  <script src="/app.js"></script>
+</body>
+</html>

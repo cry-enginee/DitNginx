@@ -1,0 +1,281 @@
+// DitNginx Lock-Free Cross-Worker Telemetry & Async Log Hub
+import JSON;
+import ditnginx.ssl;
+
+namespace ditnginx.stats;
+var io, string, table, math, time, JSON, aio, sync, tostring, tonumber, ditnginx, _OS =
+    ..io, ..string, ..table, ..math, ..time, ..JSON, ..aio, ..sync, ..tostring, ..tonumber, ..ditnginx, .._OS;
+
+var resolveLogPath = function(baseDir, p) {
+    if(_OS == "windows") {
+        if(string.match(p, "^[A-Za-z]\:") || string.startWith(p, "\\\\")) return p;
+        return io.joinpath(baseDir, string.trimleft(p, "/\\"));
+    }
+    if(string.startWith(p, "/")) return p;
+    return io.joinpath(baseDir, p);
+};
+
+var ATOM_NAMES = {
+    "req_total";
+    "req_active";
+    "conn_active";
+    "conn_accepted";
+    "status_2xx";
+    "status_3xx";
+    "status_4xx";
+    "status_5xx";
+    "bytes_in";
+    "bytes_out";
+    "cache_hits";
+    "cache_misses";
+    "rate_limited";
+    "failover_retries";
+    "circuit_trips";
+    "stream_conns";
+    "stream_bytes_in";
+    "stream_bytes_out";
+    "udp_packets";
+    "latency_sum_us";
+    "latency_count";
+    "cfg_gen";
+    "cfg_len";
+    "cfg_len_0";
+    "cfg_len_1";
+    "health_ver";
+    "health_len";
+    "health_len_0";
+    "health_len_1";
+    "stop_flag";
+};
+
+var openAtomics = function() {
+    var m = {};
+    for(i = 1; #ATOM_NAMES; 1) {
+        var nm = ATOM_NAMES[i];
+        m[nm] = sync.atomic("ditnginx:" ++ nm, 0);
+    }
+    return m;
+};
+self.openAtomics = openAtomics;
+
+var openShared = function() {
+    var m = openAtomics();
+    m.cfgBuf = sync.buffer("ditnginx:cfg_json", 524288);
+    m.healthBuf = sync.buffer("ditnginx:health_json", 262144);
+    m.logChan = sync.channel("ditnginx:log_ch", 8192);
+    return m;
+};
+self.openShared = openShared;
+
+class LogHub {
+    ctor(baseDir, cfg) {
+        this.baseDir = baseDir;
+        this.logChan = sync.channel("ditnginx:log_ch", 8192);
+        this.accessRing = {};
+        this.errorRing = {};
+        this.maxRing = 400;
+        this.running = false;
+        this.accessBuf = {};
+        this.errorBuf = {};
+        var g = (cfg && cfg.global) ? cfg.global : {};
+        var ap = g.access_log || "logs/access.log";
+        var ep = g.error_log || "logs/error.log";
+        this.accessPath = resolveLogPath(this.baseDir, ap);
+        this.errorPath = resolveLogPath(this.baseDir, ep);
+    };
+
+    updateConfig = function(cfg) {
+        var g = (cfg && cfg.global) ? cfg.global : {};
+        var ap = g.access_log || "logs/access.log";
+        var ep = g.error_log || "logs/error.log";
+        this.accessPath = resolveLogPath(this.baseDir, ap);
+        this.errorPath = resolveLogPath(this.baseDir, ep);
+    };
+
+    pushAccess = function(line) {
+        table.push(this.accessRing, line);
+        if(#this.accessRing > this.maxRing) table.remove(this.accessRing, 1);
+        table.push(this.accessBuf, line);
+    };
+
+    pushError = function(line) {
+        table.push(this.errorRing, line);
+        if(#this.errorRing > this.maxRing) table.remove(this.errorRing, 1);
+        table.push(this.errorBuf, line);
+    };
+
+    flushFiles = function() {
+        if(#this.accessBuf > 0 && this.accessPath && #this.accessPath > 0) {
+            var txt = string.join(this.accessBuf, '\n') ++ '\n';
+            this.accessBuf = {};
+            var f = io.open(this.accessPath, "a+b");
+            if(f) { f.write(txt); f.close(); }
+        }
+        if(#this.errorBuf > 0 && this.errorPath && #this.errorPath > 0) {
+            var txt = string.join(this.errorBuf, '\n') ++ '\n';
+            this.errorBuf = {};
+            var f = io.open(this.errorPath, "a+b");
+            if(f) { f.write(txt); f.close(); }
+        }
+    };
+
+    drainOnce = function(maxBatch) {
+        var n = 0;
+        var lim = maxBatch || 256;
+        while(n < lim) {
+            var msg, ok = this.logChan.tryRecv();
+            if(!ok || !msg) break;
+            if(string.startWith(msg, "E|")) {
+                this.pushError(string.slice(msg, 3));
+            } elseif(string.startWith(msg, "A|")) {
+                this.pushAccess(string.slice(msg, 3));
+            } else {
+                this.pushAccess(msg);
+            }
+            n += 1;
+        }
+        if(n > 0) this.flushFiles();
+        return n;
+    };
+
+    getLogs = function(kind, limit) {
+        var src = (kind == "error") ? this.errorRing : this.accessRing;
+        var lim = tonumber(limit) || 200;
+        var total = #src;
+        if(total <= lim) return table.clone(src);
+        var out = {};
+        for(i = total - lim + 1; total; 1) {
+            table.push(out, src[i]);
+        }
+        return out;
+    };
+
+    clear = function(kind) {
+        if(kind == "error") {
+            this.errorRing = {};
+            this.errorBuf = {};
+            if(this.errorPath) string.save(this.errorPath, "");
+        } elseif(kind == "access") {
+            this.accessRing = {};
+            this.accessBuf = {};
+            if(this.accessPath) string.save(this.accessPath, "");
+        } else {
+            this.accessRing = {}; this.errorRing = {};
+            this.accessBuf = {}; this.errorBuf = {};
+            if(this.accessPath) string.save(this.accessPath, "");
+            if(this.errorPath) string.save(this.errorPath, "");
+        }
+    };
+}
+
+class MetricsCollector {
+    ctor(baseDir) {
+        this.baseDir = baseDir;
+        this.atoms = openAtomics();
+        this.startTick = time.tick();
+        this.lastTick = this.startTick;
+        this.lastReqs = 0;
+        this.lastBytesIn = 0;
+        this.lastBytesOut = 0;
+        this.lastLatSum = 0;
+        this.lastLatCnt = 0;
+        this.qps = 0;
+        this.rxBps = 0;
+        this.txBps = 0;
+        this.avgLatMs = 0;
+        this.history = {};
+    };
+
+    sample = function(running, workersCount) {
+        var now = time.tick();
+        var dt = (now - this.lastTick) / 1000.0;
+        if(dt <= 0.05) dt = 0.05;
+
+        var reqs = this.atoms.req_total.get();
+        var bin = this.atoms.bytes_in.get();
+        var bout = this.atoms.bytes_out.get();
+        var lsum = this.atoms.latency_sum_us.get();
+        var lcnt = this.atoms.latency_count.get();
+
+        if(now > this.lastTick) {
+            this.qps = math.floor(((reqs - this.lastReqs) / dt) * 10) / 10;
+            if(this.qps < 0) this.qps = 0;
+            this.rxBps = math.floor((bin - this.lastBytesIn) / dt);
+            this.txBps = math.floor((bout - this.lastBytesOut) / dt);
+            var dcnt = lcnt - this.lastLatCnt;
+            if(dcnt > 0) {
+                this.avgLatMs = math.floor((((lsum - this.lastLatSum) / dcnt) / 1000.0) * 100) / 100;
+            } else {
+                this.avgLatMs = 0;
+            }
+            this.lastTick = now;
+            this.lastReqs = reqs;
+            this.lastBytesIn = bin;
+            this.lastBytesOut = bout;
+            this.lastLatSum = lsum;
+            this.lastLatCnt = lcnt;
+
+            table.push(this.history, {
+                ts = now;
+                qps = this.qps;
+                conns = this.atoms.conn_active.get();
+                rxBps = this.rxBps;
+                txBps = this.txBps;
+                latMs = this.avgLatMs;
+            });
+            if(#this.history > 60) table.remove(this.history, 1);
+        }
+
+        var mem = ditnginx.ssl.getMemInfo(this.baseDir);
+        return {
+            running = running ? true : false;
+            backend = aio.backend();
+            tlsBackend = aio.tlsBackend();
+            workers = workersCount || 0;
+            uptimeSec = math.floor((now - this.startTick) / 1000);
+            qps = this.qps;
+            rxBps = this.rxBps;
+            txBps = this.txBps;
+            avgLatMs = this.avgLatMs;
+            reqTotal = reqs;
+            reqActive = this.atoms.req_active.get();
+            connActive = this.atoms.conn_active.get();
+            connAccepted = this.atoms.conn_accepted.get();
+            status2xx = this.atoms.status_2xx.get();
+            status3xx = this.atoms.status_3xx.get();
+            status4xx = this.atoms.status_4xx.get();
+            status5xx = this.atoms.status_5xx.get();
+            bytesIn = bin;
+            bytesOut = bout;
+            cacheHits = this.atoms.cache_hits.get();
+            cacheMisses = this.atoms.cache_misses.get();
+            rateLimited = this.atoms.rate_limited.get();
+            failoverRetries = this.atoms.failover_retries.get();
+            circuitTrips = this.atoms.circuit_trips.get();
+            streamConns = this.atoms.stream_conns.get();
+            streamBytesIn = this.atoms.stream_bytes_in.get();
+            streamBytesOut = this.atoms.stream_bytes_out.get();
+            udpPackets = this.atoms.udp_packets.get();
+            memWorkingSetMB = mem.workingSetMB;
+            memPrivateMB = mem.privateMB;
+            history = this.history;
+        };
+    };
+
+    reset = function() {
+        var keep = {
+            ["cfg_gen"] = true; ["cfg_len"] = true; ["cfg_len_0"] = true; ["cfg_len_1"] = true;
+            ["health_ver"] = true; ["health_len"] = true; ["health_len_0"] = true; ["health_len_1"] = true;
+            ["stop_flag"] = true;
+        };
+        for(i = 1; #ATOM_NAMES; 1) {
+            var nm = ATOM_NAMES[i];
+            if(!keep[nm]) {
+                this.atoms[nm].set(0);
+            }
+        }
+        this.lastReqs = 0; this.lastBytesIn = 0; this.lastBytesOut = 0;
+        this.lastLatSum = 0; this.lastLatCnt = 0;
+        this.history = {};
+    };
+}

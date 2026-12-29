@@ -1,0 +1,44 @@
+// DitNginx Cross-Platform Standalone Binary Packager (DITPK01 Zero-Unpack VFS)
+// Usage: dit run build.aardio
+var ditExe = io._exepath || "dit";
+var targets = {
+    { entry = "app/cli.aardio", target = "win-x64-jit",   sub = "--console", out = "ditnginx-cli.exe" };
+    { entry = "app/gui.aardio", target = "win-x64-jit",   sub = "--gui",     out = "DitNginx.exe" };
+    { entry = "app/cli.aardio", target = "linux-x64-jit", sub = "",          out = "bin/ditnginx-linux-x64" };
+    { entry = "app/cli.aardio", target = "linux-arm64",   sub = "",          out = "bin/ditnginx-linux-arm64" };
+    { entry = "app/cli.aardio", target = "macos-arm64",   sub = "",          out = "bin/ditnginx-macos-arm64" };
+    { entry = "app/cli.aardio", target = "macos-x64",     sub = "",          out = "bin/ditnginx-macos-x64" };
+    { entry = "app/gui.aardio", target = "macos-x64-gui", sub = "--gui",     out = "bin/DitNginx-macos-x64-gui" };
+};
+
+var commonFlags = string.join({
+    "--preload lib/ditnginx/ssl.aardio";
+    "--preload lib/ditnginx/config.aardio";
+    "--preload lib/ditnginx/nginx_conf.aardio";
+    "--preload lib/ditnginx/nginx_ast.aardio";
+    "--preload lib/ditnginx/stats.aardio";
+    "--preload lib/ditnginx/upstream.aardio";
+    "--preload lib/ditnginx/health_checker.aardio";
+    "--preload lib/ditnginx/http_worker.aardio";
+    "--preload lib/ditnginx/stream_worker.aardio";
+    "--preload lib/ditnginx/server.aardio";
+    "--preload lib/ditnginx/admin_api.aardio";
+    "--asset lib/ditnginx/http_worker_entry.aardio";
+    "--asset lib/ditnginx/stream_worker_entry.aardio";
+    "--asset web/index.html";
+    "--asset web/style.css";
+    "--asset web/app.js";
+    "--asset web/nginx_studio.js";
+}, " ");
+
+io.createDir("bin");
+for(i = 1; #targets; 1) {
+    var t = targets[i];
+    var cmd = '"' ++ ditExe ++ '" build ' ++ t.entry ++ " --target " ++ t.target ++
+              (#t.sub > 0 ? (" " ++ t.sub) : "") ++ " " ++ commonFlags ++ " --out " ++ t.out;
+    var p = io.popen(cmd);
+    if(p) {
+        print(string.trim(p.read(-1) || ""));
+        p.close();
+    }
+}

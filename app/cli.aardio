@@ -1,0 +1,194 @@
+// DitNginx CLI Entrypoint (start, -t test, import, export, gen-cert, bench, gui)
+import JSON;
+import ditnginx.config;
+import ditnginx.nginx_conf;
+import ditnginx.ssl;
+import ditnginx.server;
+import ditnginx.admin_api;
+
+var resolveBaseDir = function() {
+    var envDir = string.getenv("DITNGINX_HOME");
+    if(envDir && #envDir > 0) {
+        return io.fullpath(envDir);
+    }
+    var cwd = io.fullpath(".");
+    if(io.exists(io.joinpath(cwd, "web", "index.html")) || io.exists(io.joinpath(cwd, "conf"))) return cwd;
+    var exeDir = io._exedir;
+    if(exeDir && (io.exists(io.joinpath(exeDir, "web", "index.html")) || io.exists(io.joinpath(exeDir, "conf")))) {
+        return io.fullpath(exeDir);
+    }
+    if(exeDir && io.exists(io.joinpath(exeDir, "..", "web", "index.html"))) {
+        return io.fullpath(io.joinpath(exeDir, ".."));
+    }
+    return exeDir ? io.fullpath(exeDir) : cwd;
+};
+
+var baseDir = resolveBaseDir();
+var argv = {};
+var envArgs = string.getenv("DITNGINX_CLI_ARGS");
+if(envArgs && #string.trim(envArgs) > 0) {
+    var parts = string.split(string.trim(envArgs), " ");
+    for(i = 1; #parts; 1) {
+        var p = string.trim(parts[i], '"');
+        if(#p > 0) table.push(argv, p);
+    }
+} elseif(_ARGV && #_ARGV > 0) {
+    argv = _ARGV;
+}
+var cmd = argv[1] ? string.lower(tostring(argv[1])) : "start";
+
+var printUsage = function() {
+    print("DitNginx 2.0 — Cross-Platform High-Performance Nginx Gateway (powered by DIT 2.0)");
+    print("Platforms: Windows (IOCP/Schannel) · Linux (io_uring/epoll/OpenSSL) · macOS (kqueue/OpenSSL)");
+    print("Usage:");
+    print("  ditnginx start               Start HTTP/HTTPS/Stream + Web Admin UI");
+    print("  ditnginx -t                  Test configuration (nginx -t style)");
+    print("  ditnginx import <file.conf>  Import standard nginx.conf into ditnginx.json");
+    print("  ditnginx export              Print generated nginx.conf");
+    print("  ditnginx gen-cert [cn] [san] Generate self-signed RSA-2048 SSL cert");
+    print("  ditnginx bench [port] [c] [r] Run IOCP HTTP/1.1 pipeline benchmark");
+    print("  ditnginx help                Show this help");
+};
+
+if(cmd == "help" || cmd == "-h" || cmd == "--help") {
+    printUsage();
+    return;
+}
+
+if(cmd == "-t" || cmd == "test") {
+    var targetFile = argv[2];
+    var cfg = null;
+    var labelPath = io.joinpath(baseDir, "conf", "nginx.conf");
+    if(targetFile && #targetFile > 0) {
+        if(!io.exists(targetFile)) {
+            print('ditnginx: [emerg] open() "' ++ targetFile ++ '" failed (file not found)');
+            error("config test failed");
+        }
+        labelPath = io.fullpath(targetFile);
+        var rawConf = string.load(labelPath) || "";
+        import ditnginx.nginx_ast;
+        var ast = ditnginx.nginx_ast.parse(rawConf);
+        cfg = ditnginx.nginx_ast.compileToRuntime(baseDir, ast, ditnginx.config.load(baseDir));
+    } else {
+        cfg = ditnginx.config.load(baseDir);
+        if(!io.exist(labelPath)) labelPath = io.joinpath(baseDir, "conf", "ditnginx.json");
+    }
+    var ok, errs, warns = ditnginx.config.validate(baseDir, cfg);
+    if(warns && #warns > 0) {
+        for(i = 1; #warns; 1) print("nginx: [warn] " ++ warns[i]);
+    }
+    if(ok) {
+        print("ditnginx: the configuration file " ++ labelPath ++ " syntax is ok");
+        print("ditnginx: configuration file " ++ labelPath ++ " test is successful");
+    } else {
+        for(i = 1; #errs; 1) print("ditnginx: [emerg] " ++ errs[i]);
+        print("ditnginx: configuration test failed");
+        error("config test failed");
+    }
+    return;
+}
+
+if(cmd == "export") {
+    var cfg = ditnginx.config.load(baseDir);
+    print(ditnginx.nginx_conf.exportNginxConf(cfg));
+    return;
+}
+
+if(cmd == "import") {
+    var confPath = argv[2];
+    if(!confPath || !io.exist(confPath)) {
+        print("Error: file not found: " ++ tostring(confPath));
+        return;
+    }
+    var txt = string.load(confPath);
+    var cur = ditnginx.config.load(baseDir);
+    var nextCfg = ditnginx.nginx_conf.importNginxConf(baseDir, txt, cur);
+    var ok, errs = ditnginx.config.validate(baseDir, nextCfg);
+    if(!ok) {
+        for(i = 1; #errs; 1) print("Error: " ++ errs[i]);
+        return;
+    }
+    ditnginx.config.save(baseDir, nextCfg, true);
+    print("Imported " ++ confPath ++ " -> conf/ditnginx.json successfully.");
+    return;
+}
+
+if(cmd == "gen-cert") {
+    var cn = argv[2] || "localhost";
+    var san = argv[3] || (cn ++ ",127.0.0.1");
+    var crt = io.joinpath(baseDir, "conf", "certs", cn ++ ".crt");
+    var key = io.joinpath(baseDir, "conf", "certs", cn ++ ".key");
+    var ok, err = ditnginx.ssl.generateSelfSigned(baseDir, cn, san, 3650, crt, key);
+    if(ok) {
+        print("Generated SSL certificate:");
+        print("  cert: " ++ crt);
+        print("  key : " ++ key);
+    } else {
+        print("Failed: " ++ tostring(err));
+    }
+    return;
+}
+
+if(cmd == "bench") {
+    var port = tonumber(argv[2]) || 0;
+    var conc = tonumber(argv[3]) || 16;
+    var rounds = tonumber(argv[4]) || 200;
+    var master = null;
+    if(port <= 0) {
+        master = ditnginx.server.MasterServer(baseDir);
+        master.startDataPlane();
+        port = 8080;
+    }
+    var pipe = 16;
+    var total = sync.atomic(0);
+    var t0 = time.tick();
+    aio.run(function() {
+        for(i = 1; conc; 1) {
+            aio.spawn(function() {
+                var cli = aio.connect("127.0.0.1", port);
+                if(!cli) return;
+                var req = 'GET / HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\n';
+                var batch = string.repeat(pipe, req);
+                for(r = 1; rounds; 1) {
+                    cli.send(batch);
+                    var got = 0;
+                    var acc = "";
+                    while(got < pipe) {
+                        var d = cli.recv(16384);
+                        if(!d) break;
+                        acc = acc ++ d;
+                        var _, cnt = string.replace(acc, "HTTP/1.1 ", "");
+                        if(cnt >= pipe) { got = pipe; break; }
+                    }
+                    total.add(got);
+                }
+                cli.close();
+            });
+        }
+    });
+    var dt = (time.tick() - t0) / 1000.0;
+    if(dt <= 0.001) dt = 0.001;
+    var n = total.get();
+    print(string.format("[DitNginx Bench] port=%d concurrency=%d requests=%d elapsed=%.3fs QPS=%.0f", port, conc, n, dt, n / dt));
+    if(master) master.stopDataPlane();
+    return;
+}
+
+// Default: `start`
+var master = ditnginx.server.MasterServer(baseDir);
+var adminHost = (master.cfg.global && master.cfg.global.admin_host) || "127.0.0.1";
+var adminPort = (master.cfg.global && tonumber(master.cfg.global.admin_port)) || 9090;
+var adminSrv = ditnginx.admin_api.start(master, adminHost, adminPort);
+var ok, err = master.startDataPlane();
+if(!ok) {
+    print("Error starting DitNginx: " ++ tostring(err));
+    if(adminSrv) adminSrv.stop();
+    return;
+}
+print(string.format("DitNginx 2.0 running! backend=%s tls=%s workers=%d", aio.backend(), aio.tlsBackend(), master.activeWorkers));
+print(string.format("Web Console: http://%s:%d/ (X-DitNginx-Token: %s)", adminHost, adminSrv ? adminSrv.port : adminPort, adminSrv ? adminSrv.token : ""));
+for(i = 1; #master.httpClusters; 1) {
+    var c = master.httpClusters[i];
+    print(string.format("  HTTP/S listening on %s:%d", c.ip, c.port));
+}
+aio.run();

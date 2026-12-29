@@ -1,0 +1,231 @@
+// DitNginx Master Server Orchestrator (Cross-Platform HTTP/HTTPS Clusters, Stream TCP/UDP, Failover, Hot Reload)
+import JSON;
+import ditnginx.config;
+import ditnginx.nginx_conf;
+import ditnginx.ssl;
+import ditnginx.stats;
+import ditnginx.health_checker;
+import ditnginx.http_worker;
+import ditnginx.stream_worker;
+
+namespace ditnginx.server;
+var io, string, table, math, time, JSON, aio, sync, crypto, tostring, tonumber, ditnginx =
+    ..io, ..string, ..table, ..math, ..time, ..JSON, ..aio, ..sync, ..crypto, ..tostring, ..tonumber, ..ditnginx;
+
+var genRandomHex = function(nBytes) {
+    var rb = (crypto && crypto.randomBytes) ? crypto.randomBytes(nBytes || 16) : null;
+    if(rb && #rb > 0) {
+        var hex = {};
+        for(i = 1; #rb; 1) table.push(hex, string.format("%02x", rb[i]));
+        return string.join(hex, "");
+    }
+    return string.format("%08x%08x", time.tick(), math.random(100000, 99999999));
+};
+
+class MasterServer {
+    ctor(baseDir) {
+        this.baseDir = io.fullpath(baseDir || ".");
+        ditnginx.config.ensureEnvironment(this.baseDir);
+        this.cfg = ditnginx.config.load(this.baseDir);
+        this.shared = ditnginx.stats.openShared();
+        this.logHub = ditnginx.stats.LogHub(this.baseDir, this.cfg);
+        this.metrics = ditnginx.stats.MetricsCollector(this.baseDir);
+        this.healthChecker = ditnginx.health_checker.HealthChecker(this.cfg);
+
+        this.httpClusters = {};
+        this.streamClusters = {};
+        this.udpServers = {};
+        this.running = false;
+        this.bgStarted = false;
+        this.lastError = "";
+        this.activeWorkers = 0;
+        this.adminToken = genRandomHex(16);
+        this.healthChecker.initFromConfig(this.cfg);
+    };
+
+    publishConfigToShm = function(cfg) {
+        var CFG_SLOT_SIZE = 262144;
+        var copy = table.clone(cfg);
+        copy._baseDir = this.baseDir;
+        var jsonStr = JSON.stringify(copy);
+        if(#jsonStr > CFG_SLOT_SIZE) {
+            var errMsg = "Configuration JSON exceeds 256KB shared memory slot limit (" ++ tostring(#jsonStr) ++ " bytes)";
+            this.lastError = errMsg;
+            this.logHub.pushError("[MASTER] " ++ errMsg);
+            return false, errMsg;
+        }
+        var nextGen = this.shared.cfg_gen.get() + 1;
+        var slot = nextGen % 2;
+        var off = (slot == 0) ? 1 : (1 + CFG_SLOT_SIZE);
+        this.shared.cfgBuf.write(off, jsonStr);
+        if(slot == 0) this.shared.cfg_len_0.set(#jsonStr);
+        else this.shared.cfg_len_1.set(#jsonStr);
+        this.shared.cfg_len.set(#jsonStr);
+        this.shared.cfg_gen.set(nextGen);
+        this.logHub.updateConfig(cfg);
+        return true;
+    };
+
+    startBackgroundTasks = function() {
+        if(this.bgStarted) return;
+        this.bgStarted = true;
+        var selfSrv = this;
+        aio.spawn(function() {
+            while(selfSrv.bgStarted) {
+                selfSrv.logHub.drainOnce(256);
+                aio.sleep(100);
+            }
+        });
+    };
+
+    startDataPlane = function() {
+        if(this.running) return true;
+        this.startBackgroundTasks();
+        var pok, perr = this.publishConfigToShm(this.cfg);
+        if(!pok) return false, perr;
+        this.healthChecker.initFromConfig(this.cfg);
+        this.healthChecker.start();
+
+        var nworkers = (this.cfg.global && this.cfg.global.resolved_workers) || 4;
+        var backlog = math.max(512, (this.cfg.global && tonumber(this.cfg.global.worker_connections)) || 2048);
+        var httpCode = ditnginx.http_worker.getWorkerCode(this.baseDir);
+        var streamCode = ditnginx.stream_worker.getTcpWorkerCode(this.baseDir);
+
+        // Deduplicate HTTP listen endpoints (ip:port)
+        var httpBindings = {};
+        if(this.cfg.http_servers) {
+            for(i = 1; #this.cfg.http_servers; 1) {
+                var s = this.cfg.http_servers[i];
+                if(s.enabled === false) continue;
+                var ip = s.listen_ip || "0.0.0.0";
+                var port = tonumber(s.listen_port);
+                if(port && port > 0) {
+                    var k = ip ++ ":" ++ tostring(port);
+                    if(!httpBindings[k]) httpBindings[k] = { ip = ip, port = port };
+                }
+            }
+        }
+
+        var totalW = 0;
+        for(k, b in httpBindings) {
+            var cl = aio.cluster(nworkers, b.ip, b.port, "aardio-jit", httpCode, backlog);
+            if(!cl) {
+                this.lastError = "Failed to bind HTTP/HTTPS port " ++ b.ip ++ ":" ++ b.port;
+                this.logHub.pushError("[MASTER] " ++ this.lastError);
+                this.stopDataPlane();
+                return false, this.lastError;
+            }
+            table.push(this.httpClusters, { cluster = cl, ip = b.ip, port = cl.port() });
+            totalW += nworkers;
+            this.logHub.pushAccess("[MASTER] Listening HTTP/S on " ++ b.ip ++ ":" ++ cl.port() ++ " (workers=" ++ nworkers ++ ", backend=" ++ aio.backend() ++ ")");
+        }
+
+        // Stream TCP & UDP listeners
+        if(this.cfg.stream_servers) {
+            for(i = 1; #this.cfg.stream_servers; 1) {
+                var ss = this.cfg.stream_servers[i];
+                if(ss.enabled === false) continue;
+                var ip = ss.listen_ip || "0.0.0.0";
+                var port = tonumber(ss.listen_port);
+                if(!port || port <= 0) continue;
+                if((ss.protocol || "tcp") == "udp") {
+                    var usrv, uerr = ditnginx.stream_worker.startUdpServer(ss, this.cfg.upstreams || {});
+                    if(!usrv) {
+                        this.lastError = tostring(uerr || ("UDP bind failed " ++ port));
+                        this.logHub.pushError("[MASTER] " ++ this.lastError);
+                        this.stopDataPlane();
+                        return false, this.lastError;
+                    }
+                    table.push(this.udpServers, { server = usrv, ip = ip, port = usrv.port });
+                    this.logHub.pushAccess("[MASTER] Listening Stream UDP on " ++ ip ++ ":" ++ usrv.port);
+                } else {
+                    var scl = aio.cluster(math.max(1, math.min(4, nworkers)), ip, port, "aardio-jit", streamCode, backlog);
+                    if(!scl) {
+                        this.lastError = "Failed to bind Stream TCP port " ++ ip ++ ":" ++ port;
+                        this.logHub.pushError("[MASTER] " ++ this.lastError);
+                        this.stopDataPlane();
+                        return false, this.lastError;
+                    }
+                    table.push(this.streamClusters, { cluster = scl, ip = ip, port = scl.port() });
+                    totalW += scl.workers();
+                    this.logHub.pushAccess("[MASTER] Listening Stream TCP on " ++ ip ++ ":" ++ scl.port());
+                }
+            }
+        }
+
+        this.activeWorkers = totalW;
+        this.running = true;
+        this.lastError = "";
+        return true;
+    };
+
+    stopDataPlane = function() {
+        this.bgStarted = false;
+        this.healthChecker.stop();
+        for(i = 1; #this.httpClusters; 1) {
+            if(this.httpClusters[i].cluster) this.httpClusters[i].cluster.stop();
+        }
+        this.httpClusters = {};
+        for(i = 1; #this.streamClusters; 1) {
+            if(this.streamClusters[i].cluster) this.streamClusters[i].cluster.stop();
+        }
+        this.streamClusters = {};
+        for(i = 1; #this.udpServers; 1) {
+            if(this.udpServers[i].server) this.udpServers[i].server.stop();
+        }
+        this.udpServers = {};
+        this.running = false;
+        this.activeWorkers = 0;
+        this.logHub.drainOnce(512);
+        return true;
+    };
+
+    reload = function(newCfg, createSnap) {
+        var target = newCfg || ditnginx.config.load(this.baseDir);
+        var ok, errs, warns = ditnginx.config.validate(this.baseDir, target);
+        if(!ok) {
+            return false, errs, warns;
+        }
+        var testCopy = table.clone(target);
+        testCopy._baseDir = this.baseDir;
+        if(#JSON.stringify(testCopy) > 262144) {
+            return false, { "Configuration JSON exceeds 256KB shared memory slot limit" }, warns;
+        }
+        target = ditnginx.config.save(this.baseDir, target, createSnap !== false);
+        var confTxt = ditnginx.nginx_conf.exportNginxConf(target);
+        string.save(io.joinpath(this.baseDir, "conf", "nginx.conf"), confTxt);
+
+        var wasRunning = this.running;
+        this.cfg = target;
+        if(wasRunning) {
+            this.stopDataPlane();
+            var sok, serr = this.startDataPlane();
+            if(!sok) {
+                return false, { serr || "restart failed" }, warns;
+            }
+        } else {
+            this.publishConfigToShm(this.cfg);
+            this.healthChecker.initFromConfig(this.cfg);
+        }
+        this.logHub.pushAccess("[MASTER] Configuration reloaded (gen=" ++ this.shared.cfg_gen.get() ++ ")");
+        return true, {}, warns;
+    };
+
+    getStatus = function() {
+        var st = this.metrics.sample(this.running, this.activeWorkers);
+        st.lastError = this.lastError;
+        st.cfgGen = this.shared.cfg_gen.get();
+        st.httpListeners = {};
+        for(i = 1; #this.httpClusters; 1) {
+            table.push(st.httpListeners, { ip = this.httpClusters[i].ip, port = this.httpClusters[i].port });
+        }
+        st.streamListeners = {};
+        for(i = 1; #this.streamClusters; 1) {
+            table.push(st.streamListeners, { proto = "tcp", ip = this.streamClusters[i].ip, port = this.streamClusters[i].port });
+        }
+        for(i = 1; #this.udpServers; 1) {
+            table.push(st.streamListeners, { proto = "udp", ip = this.udpServers[i].ip, port = this.udpServers[i].port });
+        }
+        return st;
+    };
+}

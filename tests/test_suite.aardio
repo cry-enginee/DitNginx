@@ -1,0 +1,581 @@
+// DitNginx Comprehensive Cross-Platform End-to-End & Security Audit Regression Suite
+// Zero Windows-only fsys or custom DLL dependencies — runs identically on Windows, Linux & macOS!
+import JSON;
+import zlib;
+import base64;
+import ditnginx.config;
+import ditnginx.nginx_conf;
+import ditnginx.ssl;
+import ditnginx.server;
+import ditnginx.admin_api;
+
+var resolveBaseDir = function() {
+    var envDir = string.getenv("DITNGINX_HOME");
+    if(envDir && #envDir > 0) return io.fullpath(envDir);
+    var cwd = io.fullpath(".");
+    if(io.exists(io.joinpath(cwd, "web", "index.html"))) return cwd;
+    var exeDir = io._exedir;
+    if(exeDir && io.exists(io.joinpath(exeDir, "web", "index.html"))) return io.fullpath(exeDir);
+    return cwd;
+};
+
+var rmTree;
+rmTree = function(dirPath) {
+    if(!dirPath || !io.exists(dirPath)) return;
+    if(io.isDir(dirPath)) {
+        var items = io.list(dirPath) || {};
+        for(i = 1; #items; 1) {
+            var nm = tostring(items[i]);
+            if(nm != "." && nm != "..") {
+                rmTree(io.joinpath(dirPath, nm));
+            }
+        }
+    }
+    io.remove(dirPath);
+};
+
+var baseDir = resolveBaseDir();
+var passed = 0;
+var failed = 0;
+
+io.createDir(io.joinpath(baseDir, "logs"));
+var logLine = function(s) {
+    print(s);
+    if(io.stdout && io.stdout.flush) io.stdout.flush();
+    var f = io.open(io.joinpath(baseDir, "logs", "e2e_trace.log"), "a+b");
+    if(f) { f.write(s ++ '\n'); f.close(); }
+};
+string.save(io.joinpath(baseDir, "logs", "e2e_trace.log"), "");
+
+var assertEq = function(name, got, exp) {
+    if(got == exp) {
+        passed += 1;
+        logLine("[PASS] " ++ name);
+    } else {
+        failed += 1;
+        logLine("[FAIL] " ++ name ++ " | got=" ++ tostring(got) ++ " exp=" ++ tostring(exp));
+    }
+};
+
+var assertTrue = function(name, cond, detail) {
+    if(cond) {
+        passed += 1;
+        logLine("[PASS] " ++ name);
+    } else {
+        failed += 1;
+        logLine("[FAIL] " ++ name ++ (detail ? (" | " ++ tostring(detail)) : ""));
+    }
+};
+
+var httpReq = function(port, rawReq, useTls, sni) {
+    var cli = aio.connect("127.0.0.1", port);
+    if(!cli) return null, "connect failed";
+    if(useTls) {
+        var ok, err = cli.startTls({ server = false, verify = false, serverName = sni || "localhost" });
+        if(!ok) { cli.close(); return null, "tls failed: " ++ tostring(err); }
+    }
+    cli.send(rawReq);
+    var buf = "";
+    var code, reason, hdrs, boff, cl, isChunked, ka, setCookies;
+    while(true) {
+        var d = cli.recv(16384);
+        if(!d) break;
+        buf = buf ++ d;
+        code, reason, hdrs, boff, cl, isChunked, ka, setCookies = aio.parseHttpResponse(buf);
+        if(code != null) {
+            if(cl !== null) {
+                while(#buf < boff + cl - 1) {
+                    var m = cli.recv(16384);
+                    if(!m) break;
+                    buf = buf ++ m;
+                }
+            }
+            break;
+        }
+    }
+    cli.close();
+    if(code == null) return null, "no response";
+    var body = (#buf >= boff) ? string.slice(buf, boff) : "";
+    if(cl !== null && #body > cl) body = string.slice(body, 1, cl);
+    return { code = code, reason = reason, headers = hdrs || {}, setCookies = setCookies || {}, body = body };
+};
+
+// 0. Pure-DIT Cross-Platform X.509 RSA-2048 Certificate Generation & ASN.1 Inspection (Zero DLL!)
+var certA = io.joinpath(baseDir, "conf", "certs", "test_sni_a.crt");
+var keyA  = io.joinpath(baseDir, "conf", "certs", "test_sni_a.key");
+var certB = io.joinpath(baseDir, "conf", "certs", "test_sni_b.crt");
+var keyB  = io.joinpath(baseDir, "conf", "certs", "test_sni_b.key");
+io.createDir(io.joinpath(baseDir, "conf", "certs"));
+var genOkA = ditnginx.ssl.generateSelfSigned(baseDir, "site-a.local", "site-a.local,127.0.0.1,::1", 365, certA, keyA);
+var genOkB = ditnginx.ssl.generateSelfSigned(baseDir, "site-b.local", "site-b.local,*.site-b.local", 365, certB, keyB);
+assertTrue("Pure-DIT cross-platform RSA-2048 X.509 cert generation", genOkA && genOkB);
+var certInfoA = ditnginx.ssl.inspectCert(baseDir, certA);
+assertTrue("Pure-DIT ASN.1 X.509 cert inspector", certInfoA.valid == true && string.indexOf(certInfoA.subject || "", "CN=site-a.local") != null);
+
+// Prepare static test files (including double-dot filename & HTML special-char filename for autoindex XSS check)
+var testHtmlDir = io.joinpath(baseDir, "html", "_test_e2e");
+var testAliasDir = io.joinpath(baseDir, "html", "_test_alias");
+io.createDir(testHtmlDir);
+io.createDir(testAliasDir);
+var bigText = string.repeat(40, "0123456789ABCDEF_DitNginx_Static_Gzip_Test_Payload!\n");
+string.save(io.joinpath(testHtmlDir, "sample.txt"), bigText);
+string.save(io.joinpath(testHtmlDir, "app..bundle.js"), "console.log('dots-ok');");
+string.save(io.joinpath(testHtmlDir, "safe&file'1.txt"), "XSS_CHECK");
+string.save(io.joinpath(testAliasDir, "asset.txt"), "ALIAS_OK");
+
+var mockState = {
+    b1Down = false;
+    b1Return502 = false;
+    b2Down = false;
+    b1Hits = 0;
+    b2Hits = 0;
+    bBackupHits = 0;
+    lastTeHeader = null;
+    lastBody = "";
+    lastPath = "";
+    tcp1Hits = 0;
+    sniAHits = 0;
+    sniBHits = 0;
+    udpHits = 0;
+    stop = false;
+};
+
+aio.run(function() {
+    var makeHttpMock = function(name, hitFn, isDownFn, is502Fn) {
+        var srv = aio.listen("127.0.0.1", 0, 64);
+        var port = srv.port();
+        aio.spawn(function() {
+            while(!mockState.stop) {
+                var c = srv.accept();
+                if(!c) break;
+                aio.spawn(function() {
+                    if(isDownFn && isDownFn()) { c.close(); return; }
+                    var buf = "";
+                    while(!mockState.stop) {
+                        var d = c.recv(8192);
+                        if(!d) break;
+                        if(isDownFn && isDownFn()) break;
+                        buf = buf ++ d;
+                        var req, boff = aio.parseHttpRequest(buf);
+                        if(!req) continue;
+                        var rcl = req.contentLength || 0;
+                        while(#buf < boff + rcl - 1) {
+                            var md = c.recv(8192);
+                            if(!md) break;
+                            buf = buf ++ md;
+                        }
+                        var rbody = (rcl > 0) ? string.slice(buf, boff, boff + rcl - 1) : "";
+                        buf = "";
+                        mockState.lastTeHeader = req.headers["transfer-encoding"];
+                        mockState.lastBody = rbody;
+                        mockState.lastPath = req.path;
+                        hitFn();
+                        if(is502Fn && is502Fn()) {
+                            var b = "simulated upstream 502";
+                            c.send(aio.buildHttpResponseHead(502, "Bad Gateway", { ["Content-Type"] = "text/plain" }, #b, false), b);
+                            break;
+                        }
+                        var body = JSON.stringify({ backend = name, path = req.path, body = rbody, xRealIp = req.headers["x-real-ip"] || "" });
+                        var baseHead = aio.buildHttpResponseHead(200, "OK", { ["Content-Type"] = "application/json" }, #body, req.keepAlive);
+                        if(req.path == "/api/cookies") {
+                            baseHead = string.slice(baseHead, 1, #baseHead - 2) ++ 'Set-Cookie: sid=111; HttpOnly\r\nSet-Cookie: theme=dark; Path=/\r\n\r\n';
+                        }
+                        c.send(baseHead, body);
+                        if(!req.keepAlive) break;
+                    }
+                    c.close();
+                });
+            }
+        });
+        return srv, port;
+    };
+
+    var srvB1, portB1 = makeHttpMock("B1", function(){ mockState.b1Hits += 1; }, function(){ return mockState.b1Down; }, function(){ return mockState.b1Return502; });
+    var srvB2, portB2 = makeHttpMock("B2", function(){ mockState.b2Hits += 1; }, function(){ return mockState.b2Down; }, null);
+    var srvBk, portBk = makeHttpMock("BACKUP", function(){ mockState.bBackupHits += 1; }, null, null);
+
+    var srvTcp = aio.listen("127.0.0.1", 0, 64);
+    var portTcp = srvTcp.port();
+    aio.spawn(function() {
+        while(!mockState.stop) {
+            var c = srvTcp.accept();
+            if(!c) break;
+            aio.spawn(function() {
+                mockState.tcp1Hits += 1;
+                var d = c.recv(4096);
+                if(d) c.send("TCP_ECHO:" ++ d);
+                c.close();
+            });
+        }
+    });
+
+    var tlsCtxA = aio.tlsContext({ server = true, certFile = certA, keyFile = keyA });
+    var tlsCtxB = aio.tlsContext({ server = true, certFile = certB, keyFile = keyB });
+    var makeTlsMock = function(label, ctx, hitFn) {
+        var srv = aio.listen("127.0.0.1", 0, 64);
+        var port = srv.port();
+        aio.spawn(function() {
+            while(!mockState.stop) {
+                var c = srv.accept();
+                if(!c) break;
+                aio.spawn(function() {
+                    if(c.acceptTls({ context = ctx })) {
+                        hitFn();
+                        var d = c.recv(4096);
+                        if(d) c.send("TLS_BACKEND:" ++ label);
+                    }
+                    c.close();
+                });
+            }
+        });
+        return srv, port;
+    };
+    var srvSniA, portSniA = makeTlsMock("SNI_A", tlsCtxA, function(){ mockState.sniAHits += 1; });
+    var srvSniB, portSniB = makeTlsMock("SNI_B", tlsCtxB, function(){ mockState.sniBHits += 1; });
+
+    var srvUdp = aio.udpBind("127.0.0.1", 0);
+    var portUdp = srvUdp.port();
+    aio.spawn(function() {
+        while(!mockState.stop) {
+            var pkt, ip, p = srvUdp.recvFrom(4096);
+            if(!pkt) break;
+            mockState.udpHits += 1;
+            srvUdp.sendTo(ip, p, "UDP_ECHO:" ++ pkt);
+        }
+    });
+
+    var P_HTTP = 18880;
+    var P_REDIR = 18881;
+    var P_HTTPS = 18843;
+    var P_ADMIN = 18890;
+    var P_STREAM_TCP = 18900;
+    var P_STREAM_SNI = 18901;
+    var P_STREAM_UDP = 18902;
+
+    var master = ditnginx.server.MasterServer(baseDir);
+    var savedOrigCfg = table.clone(master.cfg);
+
+    var testCfg = ditnginx.config.normalize(baseDir, {
+        global = {
+            worker_processes = 2;
+            worker_connections = 1024;
+            keepalive_timeout = 30;
+            keepalive_requests = 1000;
+            client_max_body_size = 4096;
+            admin_host = "127.0.0.1";
+            admin_port = P_ADMIN;
+            gzip = true;
+            gzip_min_length = 128;
+            gzip_comp_level = 5;
+            gzip_types = "text/plain text/html application/json";
+        };
+        ssl_certs = {
+            { id = "cert_a", name = "Site A", domains = { "site-a.local" }, certFile = "conf/certs/test_sni_a.crt", keyFile = "conf/certs/test_sni_a.key", alpn = "http/1.1" };
+            { id = "cert_b", name = "Site B", domains = { "site-b.local" }, certFile = "conf/certs/test_sni_b.crt", keyFile = "conf/certs/test_sni_b.key", alpn = "http/1.1" };
+        };
+        upstreams = {
+            {
+                id = "u_api", name = "api_pool", type = "http", lb = "round_robin", keepalive = 8,
+                proxy_next_upstream = { "error", "timeout", "http_502", "http_503" },
+                health_check = { enabled = false },
+                circuit_breaker = { enabled = false },
+                fallback = { enabled = true, status = 503, content_type = "application/json", body = '{"fallback":true}' },
+                nodes = {
+                    { host = "127.0.0.1", port = portB1, weight = 1, max_fails = 1, fail_timeout = 2, backup = false, down = false };
+                    { host = "127.0.0.1", port = portB2, weight = 1, max_fails = 1, fail_timeout = 2, backup = false, down = false };
+                    { host = "127.0.0.1", port = portBk, weight = 1, max_fails = 1, fail_timeout = 2, backup = true,  down = false };
+                };
+            };
+            {
+                id = "u_dead", name = "dead_pool", type = "http", lb = "round_robin", keepalive = 0,
+                health_check = { enabled = false },
+                circuit_breaker = { enabled = true, error_threshold = 2, open_ms = 5000 },
+                fallback = { enabled = true, status = 503, content_type = "application/json", body = '{"degraded":"ok"}' },
+                nodes = {
+                    { host = "127.0.0.1", port = 19999, weight = 1, max_fails = 1, fail_timeout = 5, backup = false, down = false };
+                };
+            };
+            {
+                id = "u_tcp", name = "tcp_pool", type = "stream", lb = "round_robin",
+                nodes = { { host = "127.0.0.1", port = portTcp, weight = 1 } };
+            };
+            {
+                id = "u_sni_a", name = "sni_a_pool", type = "stream", lb = "round_robin",
+                nodes = { { host = "127.0.0.1", port = portSniA, weight = 1 } };
+            };
+            {
+                id = "u_sni_b", name = "sni_b_pool", type = "stream", lb = "round_robin",
+                nodes = { { host = "127.0.0.1", port = portSniB, weight = 1 } };
+            };
+            {
+                id = "u_udp", name = "udp_pool", type = "stream", lb = "round_robin",
+                nodes = { { host = "127.0.0.1", port = portUdp, weight = 1 } };
+            };
+        };
+        http_servers = {
+            {
+                id = "s_http", name = "Test HTTP", enabled = true, listen_ip = "127.0.0.1", listen_port = P_HTTP,
+                ssl = false, server_names = { "localhost", "127.0.0.1" }, root = "html", index = { "index.html" }, gzip = true,
+                locations = {
+                    { match_type = "exact", path = "/nginx_status", type = "status" };
+                    { match_type = "exact", path = "/protected", type = "return", return_code = 200, return_body = "SECRET_OK", auth_basic_user = "admin", auth_basic_pass = "pass123" };
+                    { match_type = "exact", path = "/blocked", type = "return", return_code = 200, return_body = "NO", deny_ips = { "127.0.0.0/8" } };
+                    { match_type = "exact", path = "/cidr_allow", type = "return", return_code = 200, return_body = "CIDR_OK", allow_ips = { "127.0.0.0/8" }, deny_ips = { "all" } };
+                    { match_type = "exact", path = "/limited", type = "return", return_code = 200, return_body = "RL_OK", rate_limit_rps = 2 };
+                    { match_type = "prefix", path = "/assets", type = "static", alias = "html/_test_alias", add_headers = { ["X-Alias-Hdr"] = "AliasFastWire" } };
+                    { match_type = "prefix", path = "/v1/", type = "proxy", proxy_upstream = "api_pool", proxy_pass = "http://api_pool/v2/" };
+                    { match_type = "prefix", path = "/cached/", type = "proxy", proxy_upstream = "api_pool", cache_ttl = 10, proxy_headers = { ["X-Real-IP"] = "$remote_addr" } };
+                    { match_type = "prefix", path = "/api/", type = "proxy", proxy_upstream = "api_pool", proxy_headers = { ["X-Real-IP"] = "$remote_addr" } };
+                    { match_type = "prefix", path = "/dead/", type = "proxy", proxy_upstream = "dead_pool" };
+                    { match_type = "prefix", path = "/", type = "static", root = "html", index = { "index.html" }, autoindex = true, add_headers = { ["X-Served-By"] = "DitNginx-Proactor" } };
+                };
+            };
+            {
+                id = "s_redir", name = "HTTPS Redirector", enabled = true, listen_ip = "127.0.0.1", listen_port = P_REDIR,
+                ssl = false, http_redirect_https = true, https_port = P_HTTPS, server_names = { "site-a.local" },
+                locations = { { match_type = "prefix", path = "/", type = "return", return_code = 200, return_body = "OK" } };
+            };
+            {
+                id = "s_https_a", name = "HTTPS Site A", enabled = true, listen_ip = "127.0.0.1", listen_port = P_HTTPS,
+                ssl = true, ssl_cert_id = "cert_a", server_names = { "site-a.local" },
+                locations = { { match_type = "prefix", path = "/", type = "return", return_code = 200, return_body = "HELLO_SITE_A" } };
+            };
+            {
+                id = "s_https_b", name = "HTTPS Site B", enabled = true, listen_ip = "127.0.0.1", listen_port = P_HTTPS,
+                ssl = true, ssl_cert_id = "cert_b", server_names = { "site-b.local" },
+                locations = { { match_type = "prefix", path = "/", type = "return", return_code = 200, return_body = "HELLO_SITE_B" } };
+            };
+        };
+        stream_servers = {
+            { id = "st_tcp", name = "TCP", enabled = true, listen_ip = "127.0.0.1", listen_port = P_STREAM_TCP, protocol = "tcp", proxy_upstream = "tcp_pool" };
+            {
+                id = "st_sni", name = "SNI Passthrough", enabled = true, listen_ip = "127.0.0.1", listen_port = P_STREAM_SNI,
+                protocol = "tcp", ssl_preread = true, proxy_upstream = "sni_a_pool",
+                sni_routes = {
+                    { sni = "site-a.local", upstream = "sni_a_pool" };
+                    { sni = "site-b.local", upstream = "sni_b_pool" };
+                };
+            };
+            { id = "st_udp", name = "UDP", enabled = true, listen_ip = "127.0.0.1", listen_port = P_STREAM_UDP, protocol = "udp", proxy_upstream = "udp_pool" };
+        };
+    });
+
+    var adminSrv = null;
+    try {
+        master.cfg = testCfg;
+        adminSrv = ditnginx.admin_api.start(master, "127.0.0.1", P_ADMIN);
+        var adminTok = adminSrv.token;
+        var okStart, errStart = master.startDataPlane();
+        assertTrue("Master startDataPlane", okStart, errStart);
+        aio.sleep(150);
+
+        // 1. Static + Custom add_headers (MED-05) + Gzip + ETag 304 + Range 206
+        var rStatic = httpReq(P_HTTP, 'GET /_test_e2e/sample.txt HTTP/1.1\r\nHost: localhost\r\nAccept-Encoding: gzip\r\nConnection: close\r\n\r\n');
+        assertEq("Static 200 status", rStatic && rStatic.code, 200);
+        assertEq("Static Gzip Content-Encoding", rStatic && rStatic.headers["content-encoding"], "gzip");
+        assertEq("Static Fast-Wire preserves add_headers (MED-05)", rStatic && rStatic.headers["x-served-by"], "DitNginx-Proactor");
+        var unzipped = rStatic ? zlib.gzUncompress(rStatic.body) : "";
+        assertEq("Static Gzip payload integrity", unzipped, bigText);
+
+        var etag = rStatic && rStatic.headers["etag"];
+        var r304 = httpReq(P_HTTP, 'GET /_test_e2e/sample.txt HTTP/1.1\r\nHost: localhost\r\nIf-None-Match: ' ++ (etag || "") ++ '\r\nConnection: close\r\n\r\n');
+        assertEq("Static ETag 304 Not Modified", r304 && r304.code, 304);
+
+        var rRange = httpReq(P_HTTP, 'GET /_test_e2e/sample.txt HTTP/1.1\r\nHost: localhost\r\nRange: bytes=0-15\r\nConnection: close\r\n\r\n');
+        assertEq("Static Range 206 Partial Content", rRange && rRange.code, 206);
+        assertEq("Static Range body slice", rRange && rRange.body, "0123456789ABCDEF");
+
+        // 2. Security Audit Regressions: Path Traversal, %2e%2e, NTFS ADS, Alias Off-by-Slash (HIGH-02)
+        var rTrav1 = httpReq(P_HTTP, 'GET /../../conf/nginx.conf HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n');
+        assertEq("Raw Path Traversal blocked 403", rTrav1 && rTrav1.code, 403);
+
+        var rTrav2 = httpReq(P_HTTP, 'GET /%2e%2e/%2e%2e/conf/nginx.conf HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n');
+        assertEq("URL-encoded %2e%2e Traversal blocked 403 (HIGH-02)", rTrav2 && rTrav2.code, 403);
+
+        var rAds = httpReq(P_HTTP, 'GET /index.html::$DATA HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n');
+        assertEq("NTFS ADS colon blocked 403 (HIGH-02)", rAds && rAds.code, 403);
+
+        var rDotsOk = httpReq(P_HTTP, 'GET /_test_e2e/app..bundle.js HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n');
+        assertEq("Legitimate double-dot filename app..bundle.js allowed 200", rDotsOk && rDotsOk.code, 200);
+
+        var rAliasOk = httpReq(P_HTTP, 'GET /assets/asset.txt HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n');
+        assertEq("Alias valid file 200", rAliasOk && rAliasOk.body, "ALIAS_OK");
+
+        var rAliasTrav = httpReq(P_HTTP, 'GET /assets../conf/nginx.conf HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n');
+        assertTrue("Alias off-by-slash /assets../ blocked (HIGH-02)", rAliasTrav && (rAliasTrav.code == 403 || rAliasTrav.code == 404));
+
+        // 3. Autoindex HTML Escaping & Safe Redirect Host Validation (MED-01)
+        var rAuto = httpReq(P_HTTP, 'GET /_test_e2e/ HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n');
+        assertTrue("Autoindex escapes HTML special chars (MED-01)",
+            rAuto && rAuto.code == 200 && string.indexOf(rAuto.body, "safe&amp;file&#39;1.txt") != null);
+
+        var rRedirSpoof = httpReq(P_REDIR, 'GET /login HTTP/1.1\r\nHost: evil-attacker.com\r\nConnection: close\r\n\r\n');
+        assertEq("HTTPS 301 redirect blocks Host header spoofing (MED-01)",
+            rRedirSpoof && rRedirSpoof.headers["location"], "https://site-a.local:" ++ P_HTTPS ++ "/login");
+
+        // 4. HTTP Request Smuggling (HIGH-04) & DoS Limits (HIGH-03)
+        var rSmuggle = httpReq(P_HTTP, 'POST /api/smuggle HTTP/1.1\r\nHost: localhost\r\nContent-Length: 6\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n0\r\n\r\nG');
+        assertEq("CL + TE request smuggling rejected 400 (HIGH-04)", rSmuggle && rSmuggle.code, 400);
+
+        var rChunkProxy = httpReq(P_HTTP, 'POST /api/chunk_echo HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\nHELLO\r\n6\r\n_WORLD\r\n0\r\n\r\n');
+        assertEq("Chunked POST decoded & proxied 200", rChunkProxy && rChunkProxy.code, 200);
+        assertEq("Upstream received stripped Transfer-Encoding (HIGH-04)", mockState.lastTeHeader, null);
+        assertEq("Upstream received exact decoded body", mockState.lastBody, "HELLO_WORLD");
+
+        var bigChunk = string.repeat(5000, "A"); // > 4096 client_max_body_size
+        var rChunkTooBig = httpReq(P_HTTP, 'POST /api/upload HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n1388\r\n' ++ bigChunk ++ '\r\n0\r\n\r\n');
+        assertEq("Chunked body > client_max_body_size rejected 413 (HIGH-03)", rChunkTooBig && rChunkTooBig.code, 413);
+
+        var hugeHdr = string.repeat(34000, "X");
+        var rHdrTooBig = httpReq(P_HTTP, 'GET / HTTP/1.1\r\nHost: localhost\r\nX-Huge: ' ++ hugeHdr ++ '\r\n\r\n');
+        assertEq("Oversized HTTP header > 32KB rejected 431 (HIGH-03)", rHdrTooBig && rHdrTooBig.code, 431);
+
+        // 5. Reverse Proxy + Load Balancing + Multi Set-Cookie + URI Rewrite (LOW-02)
+        var rCookies = httpReq(P_HTTP, 'GET /api/cookies HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n');
+        assertEq("Proxy preserves multiple Set-Cookie headers (LOW-02)", rCookies && #(rCookies.setCookies || {}), 2);
+
+        var rRewrite = httpReq(P_HTTP, 'GET /v1/users HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n');
+        assertEq("proxy_pass URI prefix rewrite /v1/ -> /v2/ (LOW-02)", rRewrite && mockState.lastPath, "/v2/users");
+
+        var seen = {};
+        for(i = 1; 6; 1) {
+            var rp = httpReq(P_HTTP, 'GET /api/ping HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n');
+            assertEq("Proxy 200 #" ++ i, rp && rp.code, 200);
+            if(rp && rp.body) {
+                var j = JSON.parse(rp.body);
+                seen[j.backend] = (seen[j.backend] || 0) + 1;
+                if(i == 1) assertEq("Proxy X-Real-IP header", j.xRealIp, "127.0.0.1");
+            }
+        }
+        assertTrue("Load Balancer distributed across B1 & B2", (seen["B1"] || 0) > 0 && (seen["B2"] || 0) > 0, JSON.stringify(seen));
+
+        var rCache1 = httpReq(P_HTTP, 'GET /cached/item HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n');
+        var rCache2 = httpReq(P_HTTP, 'GET /cached/item HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n');
+        var rCache3 = httpReq(P_HTTP, 'GET /cached/item HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n');
+        assertTrue("Proxy Cache HIT works", (rCache2 && rCache2.headers["x-cache-status"] == "HIT") || (rCache3 && rCache3.headers["x-cache-status"] == "HIT"));
+
+        // 6. Failover (proxy_next_upstream + backup + fallback)
+        mockState.b1Return502 = true;
+        var rRetry = httpReq(P_HTTP, 'GET /api/retry HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n');
+        assertEq("Failover proxy_next_upstream avoids 502", rRetry && rRetry.code, 200);
+
+        mockState.b1Down = true;
+        mockState.b2Down = true;
+        var rBk = httpReq(P_HTTP, 'GET /api/backup_check HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n');
+        assertEq("Failover promotes BACKUP server", rBk && rBk.code, 200);
+        assertTrue("Backup server received traffic", rBk && string.indexOf(rBk.body, "BACKUP") != null);
+
+        var rDead = httpReq(P_HTTP, 'GET /dead/test HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n');
+        assertEq("Graceful Degradation Fallback status 503", rDead && rDead.code, 503);
+        assertEq("Graceful Degradation Fallback header", rDead && rDead.headers["x-ditnginx-failover"], "fallback");
+
+        // 7. HTTPS + Multi-Domain SNI Routing (powered by pure-DIT X.509 certs!)
+        var rSniA = httpReq(P_HTTPS, 'GET / HTTP/1.1\r\nHost: site-a.local\r\nConnection: close\r\n\r\n', true, "site-a.local");
+        var rSniB = httpReq(P_HTTPS, 'GET / HTTP/1.1\r\nHost: site-b.local\r\nConnection: close\r\n\r\n', true, "site-b.local");
+        assertEq("HTTPS SNI Site A", rSniA && rSniA.body, "HELLO_SITE_A");
+        assertEq("HTTPS SNI Site B", rSniB && rSniB.body, "HELLO_SITE_B");
+
+        // 8. Constant-Time Basic Auth (LOW-01), CIDR ACL (LOW-03), Rate Limit
+        var rAuthNo = httpReq(P_HTTP, 'GET /protected HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n');
+        assertEq("Basic Auth 401 without creds", rAuthNo && rAuthNo.code, 401);
+        var tok = base64.encode("admin:pass123");
+        var rAuthOk = httpReq(P_HTTP, 'GET /protected HTTP/1.1\r\nHost: localhost\r\nAuthorization: Basic ' ++ tok ++ '\r\nConnection: close\r\n\r\n');
+        assertEq("Basic Auth 200 with valid creds (crypto.constEq)", rAuthOk && rAuthOk.code, 200);
+
+        var rDenyCidr = httpReq(P_HTTP, 'GET /blocked HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n');
+        assertEq("IPv4 CIDR 127.0.0.0/8 deny 403 (LOW-03)", rDenyCidr && rDenyCidr.code, 403);
+
+        var rAllowCidr = httpReq(P_HTTP, 'GET /cidr_allow HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n');
+        assertEq("IPv4 CIDR 127.0.0.0/8 allow + deny all 200 (LOW-03)", rAllowCidr && rAllowCidr.code, 200);
+
+        var got429 = false;
+        for(i = 1; 10; 1) {
+            var rRl = httpReq(P_HTTP, 'GET /limited HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n');
+            if(rRl && rRl.code == 429) { got429 = true; break; }
+        }
+        assertTrue("Rate Limiter triggers 429 Too Many Requests", got429);
+
+        // 9. Stream L4 TCP + ssl_preread SNI Passthrough + UDP Proxy
+        var cliTcp = aio.connect("127.0.0.1", P_STREAM_TCP);
+        if(cliTcp) {
+            cliTcp.send("PING_L4");
+            var td = cliTcp.recv(1024);
+            cliTcp.close();
+            assertEq("Stream TCP relay response", td, "TCP_ECHO:PING_L4");
+        }
+
+        var testSniPass = function(sni) {
+            var cli = aio.connect("127.0.0.1", P_STREAM_SNI);
+            if(!cli) return "";
+            var ok = cli.startTls({ server = false, verify = false, serverName = sni });
+            if(!ok) { cli.close(); return "TLS_ERR"; }
+            cli.send("HI");
+            var resp = cli.recv(1024);
+            cli.close();
+            return resp;
+        };
+        assertEq("Stream ssl_preread SNI -> site-a.local", testSniPass("site-a.local"), "TLS_BACKEND:SNI_A");
+        assertEq("Stream ssl_preread SNI -> site-b.local", testSniPass("site-b.local"), "TLS_BACKEND:SNI_B");
+
+        var cliUdp = aio.udpBind("127.0.0.1", 0);
+        if(cliUdp) {
+            cliUdp.sendTo("127.0.0.1", P_STREAM_UDP, "HELLO_UDP");
+            var upkt = cliUdp.recvFrom(1024);
+            cliUdp.close();
+            assertEq("Stream UDP relay response", upkt, "UDP_ECHO:HELLO_UDP");
+        }
+
+        // 10. Admin API Security Hardening (HIGH-01) & Lossless Visual AST
+        var rAdmNoTok = httpReq(P_ADMIN, 'GET /api/status HTTP/1.1\r\nHost: 127.0.0.1:' ++ P_ADMIN ++ '\r\nConnection: close\r\n\r\n');
+        assertEq("Admin API rejects unauthenticated /api/status 401 (HIGH-01)", rAdmNoTok && rAdmNoTok.code, 401);
+        assertEq("Admin API removes wildcard CORS header (HIGH-01)", rAdmNoTok && rAdmNoTok.headers["access-control-allow-origin"], null);
+
+        var rAdmCsrf = httpReq(P_ADMIN, 'GET /api/status HTTP/1.1\r\nHost: 127.0.0.1:' ++ P_ADMIN ++ '\r\nOrigin: http://evil.com\r\nSec-Fetch-Site: cross-site\r\nX-DitNginx-Token: ' ++ adminTok ++ '\r\nConnection: close\r\n\r\n');
+        assertEq("Admin API blocks cross-site Origin/Sec-Fetch-Site 403 (HIGH-01)", rAdmCsrf && rAdmCsrf.code, 403);
+
+        var rAdmHtml = httpReq(P_ADMIN, 'GET / HTTP/1.1\r\nHost: 127.0.0.1:' ++ P_ADMIN ++ '\r\nConnection: close\r\n\r\n');
+        assertTrue("Admin UI injects per-boot meta session token", rAdmHtml && string.indexOf(rAdmHtml.body, adminTok) != null);
+
+        var rAdmOk = httpReq(P_ADMIN, 'GET /api/status HTTP/1.1\r\nHost: 127.0.0.1:' ++ P_ADMIN ++ '\r\nX-DitNginx-Token: ' ++ adminTok ++ '\r\nConnection: close\r\n\r\n');
+        assertEq("Admin API accepts valid X-DitNginx-Token 200", rAdmOk && rAdmOk.code, 200);
+
+        var badOpenBody = JSON.stringify({ path = "web/app.js" });
+        var rBadOpen = httpReq(P_ADMIN, 'POST /api/nginx-conf/open-file HTTP/1.1\r\nHost: 127.0.0.1:' ++ P_ADMIN ++ '\r\nX-DitNginx-Token: ' ++ adminTok ++ '\r\nContent-Type: application/json\r\nContent-Length: ' ++ #badOpenBody ++ '\r\nConnection: close\r\n\r\n' ++ badOpenBody);
+        assertEq("Admin API /open-file blocks files outside conf/*.conf 403 (HIGH-01)", rBadOpen && rBadOpen.code, 403);
+
+        var badCertBody = JSON.stringify({ id = "../pwn", cn = "localhost" });
+        var rBadCert = httpReq(P_ADMIN, 'POST /api/certs/self-signed HTTP/1.1\r\nHost: 127.0.0.1:' ++ P_ADMIN ++ '\r\nX-DitNginx-Token: ' ++ adminTok ++ '\r\nContent-Type: application/json\r\nContent-Length: ' ++ #badCertBody ++ '\r\nConnection: close\r\n\r\n' ++ badCertBody);
+        assertEq("Admin API /certs/self-signed blocks traversal id 400 (HIGH-01)", rBadCert && rBadCert.code, 400);
+
+        var sampleCustomConf = '# Custom header comment\nworker_processes auto;\nevents { worker_connections 2048; }\nhttp {\n    limit_req_zone $binary_remote_addr zone=myzone:10m rate=25r/s;\n    upstream demo_up {\n        least_conn;\n        server 127.0.0.1:18081 weight=3 max_fails=2 fail_timeout=5s;\n        server 127.0.0.1:18082 backup;\n        health_check protocol=http uri=/ok interval=2s fails=2 passes=1;\n        circuit_breaker threshold=4 open=8s;\n        failover_fallback 503 "{\\"degraded\\":true}";\n    }\n    server {\n        listen 18888;\n        server_name demo.local;\n        proxy_buffering off;\n        location / {\n            proxy_pass http://demo_up;\n        }\n    }\n}\n';
+        var parsePayload = JSON.stringify({ raw = sampleCustomConf });
+        var rAstParse = httpReq(P_ADMIN, 'POST /api/nginx-conf/parse HTTP/1.1\r\nHost: 127.0.0.1:' ++ P_ADMIN ++ '\r\nX-DitNginx-Token: ' ++ adminTok ++ '\r\nContent-Type: application/json\r\nContent-Length: ' ++ #parsePayload ++ '\r\nConnection: close\r\n\r\n' ++ parsePayload);
+        var pRes = rAstParse ? JSON.parse(rAstParse.body) : {};
+        assertTrue("Visual AST /parse validates complex nginx.conf", pRes.ok == true && pRes.ast != null);
+
+        var fmtPayload = JSON.stringify({ ast = pRes.ast });
+        var rAstFmt = httpReq(P_ADMIN, 'POST /api/nginx-conf/format HTTP/1.1\r\nHost: 127.0.0.1:' ++ P_ADMIN ++ '\r\nX-DitNginx-Token: ' ++ adminTok ++ '\r\nContent-Type: application/json\r\nContent-Length: ' ++ #fmtPayload ++ '\r\nConnection: close\r\n\r\n' ++ fmtPayload);
+        var fRes = rAstFmt ? JSON.parse(rAstFmt.body) : {};
+        assertTrue("Visual AST lossless format preserves comments & custom directives",
+            fRes.ok == true &&
+            string.indexOf(fRes.raw || "", "# Custom header comment") != null &&
+            string.indexOf(fRes.raw || "", "proxy_buffering off;") != null &&
+            string.indexOf(fRes.raw || "", "circuit_breaker threshold=4 open=8s;") != null);
+    } catch(ex) {
+        logLine("UNCAUGHT EXCEPTION: " ++ tostring(ex));
+        failed += 1;
+    }
+
+    mockState.stop = true;
+    master.stopDataPlane();
+    if(adminSrv) adminSrv.stop();
+    srvB1.close(); srvB2.close(); srvBk.close();
+    srvTcp.close(); srvSniA.close(); srvSniB.close(); srvUdp.close();
+});
+
+rmTree(testHtmlDir);
+rmTree(testAliasDir);
+io.remove(certA); io.remove(keyA); io.remove(certB); io.remove(keyB);
+
+print('\n=== DitNginx Cross-Platform E2E & Security Audit Summary: ' ++ passed ++ ' PASSED, ' ++ failed ++ ' FAILED ===');
+if(failed > 0) error("DitNginx E2E suite had failures");

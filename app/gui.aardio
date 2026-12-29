@@ -1,0 +1,149 @@
+// DitNginx Cross-Platform Graphical & Server Entrypoint
+// - Windows: Native Win32 win.form + Edge WebView2 + System Tray + Multi-Core IOCP
+// - macOS:   Native Cocoa win.form + WKWebView + Multi-Core kqueue
+// - Linux / Headless: Multi-Core io_uring/epoll + Embedded Web Console Server
+import ditnginx.server;
+import ditnginx.admin_api;
+import ditnginx.config;
+
+var resolveBaseDir = function() {
+    var envDir = string.getenv("DITNGINX_HOME");
+    if(envDir && #envDir > 0) return io.fullpath(envDir);
+    var cwd = io.fullpath(".");
+    if(io.exists(io.joinpath(cwd, "web", "index.html")) || io.exists(io.joinpath(cwd, "conf"))) return cwd;
+    var exeDir = io._exedir;
+    if(exeDir && (io.exists(io.joinpath(exeDir, "web", "index.html")) || io.exists(io.joinpath(exeDir, "conf")))) {
+        return io.fullpath(exeDir);
+    }
+    if(exeDir && io.exists(io.joinpath(exeDir, "..", "web", "index.html"))) {
+        return io.fullpath(io.joinpath(exeDir, ".."));
+    }
+    return exeDir ? io.fullpath(exeDir) : cwd;
+};
+
+var baseDir = resolveBaseDir();
+var master = ditnginx.server.MasterServer(baseDir);
+
+var adminHost = (master.cfg.global && master.cfg.global.admin_host) || "127.0.0.1";
+var adminPort = (master.cfg.global && tonumber(master.cfg.global.admin_port)) || 9090;
+var adminSrv, adminErr = ditnginx.admin_api.start(master, adminHost, adminPort);
+if(!adminSrv) {
+    adminSrv, adminErr = ditnginx.admin_api.start(master, adminHost, 0);
+}
+var actualAdminPort = adminSrv ? adminSrv.port : adminPort;
+
+// Start Nginx Data Plane (HTTP/HTTPS + Stream + Active Health Checker)
+var startOk, startErr = master.startDataPlane();
+
+// Headless CI verification mode
+if(string.getenv("DITNGINX_GUI_HEADLESS") == "1") {
+    aio.poll(50);
+    var st = master.getStatus();
+    print("DITNGINX_GUI_HEADLESS_OK os=" ++ tostring(_OS) ++ " adminPort=" ++ tostring(actualAdminPort) ++ " running=" ++ tostring(st.running) ++ " workers=" ++ tostring(st.workers) ++ " backend=" ++ tostring(st.backend));
+    master.stopDataPlane();
+    if(adminSrv) adminSrv.stop();
+    return;
+}
+
+var isWinGui = (win32 && win32.available && win32.available());
+var isMacGui = (macos && macos.available && macos.available());
+var adminUrl = "http://" ++ adminHost ++ ":" ++ tostring(actualAdminPort) ++ "/";
+
+// Linux or Headless environment: run directly as async daemon + Web Console
+if(!isWinGui && !isMacGui) {
+    print(string.format("DitNginx 2.0 (%s/%s) running! backend=%s tls=%s workers=%d",
+        tostring(_OS), tostring(_ARCH), aio.backend(), aio.tlsBackend(), master.activeWorkers));
+    print(string.format("Web Console: %s (X-DitNginx-Token: %s)", adminUrl, adminSrv ? adminSrv.token : ""));
+    aio.run();
+    return;
+}
+
+import win.ui;
+import web.view;
+
+var mainForm = win.form(
+    text = "DitNginx 2.0 — Cross-Platform High-Performance Gateway (" ++ aio.backend() ++ ")";
+    right = 1280;
+    bottom = 800;
+    bgcolor = 0x20110B;
+);
+
+if(isWinGui) {
+    import hpsocket;
+    hpsocket.attach(mainForm, 5);
+} elseif(mainForm.setInterval) {
+    mainForm.setInterval(function() { aio.poll(2); }, 5);
+}
+
+var wb = null;
+var wvErr = null;
+try {
+    wb = web.view(mainForm, {
+        userDataDir = io.joinpath(baseDir, "logs", ".webview2_cache");
+    });
+    if(wb) {
+        wb.go(adminUrl);
+    }
+} catch(e) {
+    wvErr = tostring(e);
+}
+
+if(!wb) {
+    mainForm.add(
+        lblInfo = {
+            cls = "static";
+            left = 36; top = 36; right = 880; bottom = 140;
+            text = "Embedded WebView unavailable (" ++ tostring(wvErr || "") ++ "). Open Web Console in browser: " ++ adminUrl;
+            color = 0xF0E8E2;
+            transparent = 1;
+        };
+    );
+}
+
+var tray = null;
+if(isWinGui) {
+    try {
+        import win.util.tray;
+        tray = win.util.tray(mainForm, null, "DitNginx 2.0 (" ++ (startOk ? "Running" : "Stopped") ++ ") - " ++ adminUrl);
+        mainForm.onTrayMessage = function(msg) {
+            if(msg == 0x203/*_WM_LBUTTONDBLCLK*/ || msg == 0x202/*_WM_LBUTTONUP*/) {
+                mainForm.show(true);
+                win.setForeground(mainForm.hwnd);
+            } elseif(msg == 0x205/*_WM_RBUTTONUP*/) {
+                var menu = win.ui.popmenu(mainForm);
+                menu.add("打开控制台 (Show Console)", function() {
+                    mainForm.show(true);
+                    win.setForeground(mainForm.hwnd);
+                });
+                menu.add("重载配置 (Reload Config)", function() {
+                    master.reload(null, false);
+                });
+                menu.add(master.running ? "停止服务 (Stop)" : "启动服务 (Start)", function() {
+                    if(master.running) master.stopDataPlane();
+                    else master.startDataPlane();
+                });
+                menu.add();
+                menu.add("退出 DitNginx (Exit)", function() {
+                    mainForm.allowRealClose = true;
+                    mainForm.close();
+                });
+                var pt = win.getCursorPos();
+                menu.popup(pt.x, pt.y, true);
+            }
+        };
+    } catch(e) {}
+}
+
+mainForm.onClose = function() {
+    if(isWinGui && !mainForm.allowRealClose && tray && string.getenv("DITNGINX_CLOSE_EXIT") != "1") {
+        mainForm.show(false);
+        tray.pop("DitNginx 正在后台运行，双击托盘图标恢复控制台。", "DitNginx 2.0");
+        return true;
+    }
+    master.stopDataPlane();
+    if(adminSrv) adminSrv.stop();
+    if(tray) tray.delete();
+};
+
+mainForm.show();
+win.loopMessage();

@@ -1,0 +1,268 @@
+// DitNginx Upstream Load Balancer, Passive/Active Health State & Circuit Breaker
+import JSON;
+
+namespace ditnginx.upstream;
+var string, table, math, time, JSON, sync, call, type, tostring, tonumber =
+    ..string, ..table, ..math, ..time, ..JSON, ..sync, ..call, ..type, ..tostring, ..tonumber;
+
+// FNV-1a 32-bit hash for ip_hash & consistent hashing
+var fnv1a32 = function(str) {
+    var h = 2166136261;
+    var s = tostring(str || "");
+    for(i = 1; #s; 1) {
+        h = (h ^ s[i]) & 0xFFFFFFFF;
+        h = ((h * 16777619) & 0xFFFFFFFF);
+    }
+    if(h < 0) h += 4294967296.0;
+    return h;
+};
+self.fnv1a32 = fnv1a32;
+
+class UpstreamRouter {
+    ctor(upstreamsList) {
+        this.upstreams = {};
+        this.healthVerAtom = sync.atomic("ditnginx:health_ver", 0);
+        this.healthLenAtom = sync.atomic("ditnginx:health_len", 0);
+        this.healthLen0Atom = sync.atomic("ditnginx:health_len_0", 0);
+        this.healthLen1Atom = sync.atomic("ditnginx:health_len_1", 0);
+        this.healthBuf = sync.buffer("ditnginx:health_json", 262144);
+        this.circuitTripAtom = sync.atomic("ditnginx:circuit_trips", 0);
+        this.lastHealthVer = -1;
+        this.remoteHealth = {}; // upstreamName -> { circuitState, nodes = { [idx] = { healthy, manualDown, ... } } }
+
+        if(upstreamsList) {
+            for(i = 1; #upstreamsList; 1) {
+                var u = upstreamsList[i];
+                if(u && u.name) {
+                    var rt = { def = u, nodes = {} };
+                    var nodes = u.nodes || {};
+                    for(ni = 1; #nodes; 1) {
+                        var nd = nodes[ni];
+                        var keyPrefix = "ditnginx:u:" ++ u.name ++ ":" ++ ni;
+                        table.push(rt.nodes, {
+                            idx = ni;
+                            host = nd.host;
+                            port = tonumber(nd.port) || 80;
+                            weight = math.max(1, tonumber(nd.weight) || 1);
+                            maxFails = tonumber(nd.max_fails) || 3;
+                            failTimeoutMs = (tonumber(nd.fail_timeout) || 10) * 1000;
+                            backup = nd.backup ? true : false;
+                            down = nd.down ? true : false;
+                            cw = 0;
+                            connsAtom = sync.atomic(keyPrefix ++ ":c", 0);
+                            failsAtom = sync.atomic(keyPrefix ++ ":f", 0);
+                            downUntilAtom = sync.atomic(keyPrefix ++ ":d", 0);
+                        });
+                    }
+                    this.upstreams[u.name] = rt;
+                }
+            }
+        }
+    };
+
+    registerUpstream = function(u) {
+        if(!u || !u.name) return;
+        var rt = {
+            def = u;
+            nodes = {};
+        };
+        var nodes = u.nodes || {};
+        for(i = 1; #nodes; 1) {
+            var nd = nodes[i];
+            var keyPrefix = "ditnginx:u:" ++ u.name ++ ":" ++ i;
+            table.push(rt.nodes, {
+                idx = i;
+                host = nd.host;
+                port = tonumber(nd.port) || 80;
+                weight = math.max(1, tonumber(nd.weight) || 1);
+                maxFails = tonumber(nd.max_fails) || 3;
+                failTimeoutMs = (tonumber(nd.fail_timeout) || 10) * 1000;
+                backup = nd.backup ? true : false;
+                down = nd.down ? true : false;
+                cw = 0; // smooth weighted round-robin current_weight
+                connsAtom = sync.atomic(keyPrefix ++ ":c", 0);
+                failsAtom = sync.atomic(keyPrefix ++ ":f", 0);
+                downUntilAtom = sync.atomic(keyPrefix ++ ":d", 0);
+            });
+        }
+        this.upstreams[u.name] = rt;
+    };
+
+    syncHealthIfNeeded = function() {
+        var HEALTH_SLOT_SIZE = 131072;
+        for(tryIdx = 1; 3; 1) {
+            var ver = this.healthVerAtom.get();
+            if(ver == this.lastHealthVer) return;
+            var slot = ver % 2;
+            var len = (slot == 0) ? this.healthLen0Atom.get() : this.healthLen1Atom.get();
+            var off = (slot == 0) ? 1 : (1 + HEALTH_SLOT_SIZE);
+            if(len <= 0) {
+                len = this.healthLenAtom.get();
+                off = 1;
+            }
+            if(len <= 0 || len > HEALTH_SLOT_SIZE) return;
+            var raw = this.healthBuf.read(off, len);
+            if(this.healthVerAtom.get() != ver) continue;
+            this.lastHealthVer = ver;
+            if(!raw || #raw == 0) return;
+            var ok, obj = call(JSON.parse, JSON, raw);
+            if(ok && type(obj) == "table") {
+                this.remoteHealth = obj;
+            }
+            return;
+        }
+    };
+
+    isNodeAvailable = function(upName, node, nowMs, allowBackup) {
+        if(node.down) return false;
+        if(node.backup && !allowBackup) return false;
+        if(!node.backup && allowBackup) return false;
+
+        var rh = this.remoteHealth[upName];
+        if(rh && rh.nodes && rh.nodes[node.idx]) {
+            var rnode = rh.nodes[node.idx];
+            if(rnode.manualDown) return false;
+            if(rnode.activeHealthy === false) return false;
+        }
+        var downUntil = node.downUntilAtom.get();
+        if(downUntil > 0 && nowMs < downUntil) return false;
+        return true;
+    };
+
+    isCircuitOpen = function(upName) {
+        var rh = this.remoteHealth[upName];
+        if(rh && rh.circuitState == "OPEN") return true;
+        return false;
+    };
+
+    pickFromCandidates = function(rt, cands, hashKey) {
+        var n = #cands;
+        if(n == 0) return null;
+        if(n == 1) return cands[1];
+
+        var lb = (rt.def && rt.def.lb) ? rt.def.lb : "round_robin";
+        if(lb == "least_conn") {
+            var best = cands[1];
+            var bestScore = (best.connsAtom.get() + 1.0) / best.weight;
+            for(i = 2; n; 1) {
+                var cand = cands[i];
+                var sc = (cand.connsAtom.get() + 1.0) / cand.weight;
+                if(sc < bestScore) {
+                    best = cand;
+                    bestScore = sc;
+                }
+            }
+            return best;
+        } elseif(lb == "ip_hash" || lb == "hash_consistent") {
+            var h = fnv1a32(hashKey || "0.0.0.0");
+            if(lb == "hash_consistent") {
+                var best = cands[1];
+                var bestScore = 0;
+                for(i = 1; n; 1) {
+                    var cand = cands[i];
+                    var score = fnv1a32(cand.host ++ ":" ++ cand.port ++ "#" ++ tostring(h));
+                    if(i == 1 || score > bestScore) {
+                        best = cand;
+                        bestScore = score;
+                    }
+                }
+                return best;
+            }
+            var idx = (math.floor(h) % n) + 1;
+            return cands[idx];
+        } elseif(lb == "random") {
+            var totalW = 0;
+            for(i = 1; n; 1) totalW += cands[i].weight;
+            var r = (time.tick() % math.max(1, totalW)) + 1;
+            var acc = 0;
+            for(i = 1; n; 1) {
+                acc += cands[i].weight;
+                if(r <= acc) return cands[i];
+            }
+            return cands[1];
+        }
+
+        // Default: Smooth Weighted Round-Robin (Nginx official algorithm)
+        var totalW = 0;
+        var best = null;
+        for(i = 1; n; 1) {
+            var cand = cands[i];
+            cand.cw = cand.cw + cand.weight;
+            totalW += cand.weight;
+            if(!best || cand.cw > best.cw) best = cand;
+        }
+        if(best) best.cw = best.cw - totalW;
+        return best;
+    };
+
+    // Select best node excluding already tried indices in `triedMap`
+    selectNode = function(upName, hashKey, triedMap) {
+        this.syncHealthIfNeeded();
+        var rt = this.upstreams[upName];
+        if(!rt) return null, "upstream not found";
+        if(this.isCircuitOpen(upName)) {
+            return null, "circuit_open", rt.def;
+        }
+
+        var nowMs = time.tick();
+        var primaries = {};
+        var backups = {};
+        for(i = 1; #rt.nodes; 1) {
+            var nd = rt.nodes[i];
+            if(triedMap && triedMap[nd.idx]) continue;
+            if(this.isNodeAvailable(upName, nd, nowMs, false)) {
+                table.push(primaries, nd);
+            } elseif(this.isNodeAvailable(upName, nd, nowMs, true)) {
+                table.push(backups, nd);
+            }
+        }
+
+        if(#primaries > 0) {
+            return this.pickFromCandidates(rt, primaries, hashKey), null, rt.def;
+        }
+        if(#backups > 0) {
+            return this.pickFromCandidates(rt, backups, hashKey), null, rt.def;
+        }
+        return null, "no_live_upstream", rt.def;
+    };
+
+    acquireNode = function(node) {
+        if(node && node.connsAtom) node.connsAtom.add(1);
+    };
+
+    releaseNode = function(node) {
+        if(node && node.connsAtom) {
+            var cur = node.connsAtom.add(-1);
+            if(cur < 0) node.connsAtom.set(0);
+        }
+    };
+
+    recordSuccess = function(upName, node) {
+        if(!node) return;
+        if(node.failsAtom.get() > 0) node.failsAtom.set(0);
+        if(node.downUntilAtom.get() > 0) node.downUntilAtom.set(0);
+    };
+
+    recordFailure = function(upName, node) {
+        if(!node) return;
+        var f = node.failsAtom.add(1);
+        if(node.maxFails > 0 && f >= node.maxFails) {
+            var until = time.tick() + node.failTimeoutMs;
+            node.downUntilAtom.set(until);
+            node.failsAtom.set(0);
+        }
+        var rt = this.upstreams[upName];
+        if(rt && rt.def && rt.def.circuit_breaker && rt.def.circuit_breaker.enabled) {
+            var cbAtom = sync.atomic("ditnginx:cb_err:" ++ upName, 0);
+            var errCnt = cbAtom.add(1);
+            var thresh = tonumber(rt.def.circuit_breaker.error_threshold) || 5;
+            if(errCnt >= thresh) {
+                var tripAtom = sync.atomic("ditnginx:cb_tripped:" ++ upName, 0);
+                if(tripAtom.get() == 0) {
+                    tripAtom.set(1);
+                    this.circuitTripAtom.add(1);
+                }
+            }
+        }
+    };
+}

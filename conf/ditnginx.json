@@ -1,0 +1,415 @@
+{
+  "global": {
+    "access_log": "logs/access.log",
+    "admin_host": "127.0.0.1",
+    "admin_port": 9090,
+    "client_max_body_size": 10485760,
+    "error_log": "logs/error.log",
+    "gzip": true,
+    "gzip_comp_level": 5,
+    "gzip_min_length": 256,
+    "gzip_types": "text/plain text/css application/json application/javascript text/xml application/xml text/javascript image/svg+xml",
+    "keepalive_requests": 1000,
+    "keepalive_timeout": 1,
+    "resolved_workers": 6,
+    "server_tokens": false,
+    "worker_connections": 4096,
+    "worker_processes": "auto"
+  },
+  "http_servers": [
+    {
+      "autoindex": false,
+      "cache": {
+        "enabled": true,
+        "max_bytes": 33554432,
+        "ttl_sec": 30
+      },
+      "conn_limit": {
+        "enabled": false,
+        "max_conns": 200
+      },
+      "enabled": true,
+      "gzip": true,
+      "http_redirect_https": false,
+      "https_port": 8443,
+      "id": "n17",
+      "index": [
+        "index.html",
+        "index.htm"
+      ],
+      "listen_ip": "0.0.0.0",
+      "listen_port": 8080,
+      "locations": [
+        {
+          "add_headers": {},
+          "alias": "",
+          "allow_ips": {},
+          "autoindex": false,
+          "cache_ttl": 0,
+          "deny_ips": {},
+          "index": [
+            "index.html",
+            "index.htm"
+          ],
+          "match_type": "exact",
+          "path": "/nginx_status",
+          "proxy_connect_timeout_ms": 3000,
+          "proxy_headers": {},
+          "proxy_pass": "",
+          "proxy_read_timeout_ms": 30000,
+          "proxy_upstream": "",
+          "rate_limit_rps": 0,
+          "return_body": "",
+          "return_code": 0,
+          "root": "",
+          "try_files": "",
+          "type": "status",
+          "websocket": false
+        },
+        {
+          "add_headers": {
+            "X-Powered-By": "DitNginx/2.0"
+          },
+          "alias": "",
+          "allow_ips": {},
+          "autoindex": false,
+          "cache_ttl": 0,
+          "deny_ips": {},
+          "index": [
+            "index.html",
+            "index.htm"
+          ],
+          "match_type": "prefix",
+          "path": "/api/",
+          "proxy_connect_timeout_ms": 3000,
+          "proxy_headers": {
+            "Connection": "upgrade",
+            "Upgrade": "$http_upgrade",
+            "X-Forwarded-For": "$proxy_add_x_forwarded_for",
+            "X-Forwarded-Proto": "$scheme",
+            "X-Real-IP": "$remote_addr"
+          },
+          "proxy_pass": "http://backend_pool",
+          "proxy_read_timeout_ms": 30000,
+          "proxy_upstream": "",
+          "rate_limit_rps": 0,
+          "return_body": "",
+          "return_code": 0,
+          "root": "",
+          "try_files": "",
+          "type": "proxy",
+          "websocket": true
+        },
+        {
+          "add_headers": {
+            "X-Served-By": "DitNginx-IOCP"
+          },
+          "alias": "",
+          "allow_ips": {},
+          "autoindex": true,
+          "cache_ttl": 0,
+          "deny_ips": {},
+          "index": [
+            "index.html",
+            "index.htm"
+          ],
+          "match_type": "prefix",
+          "path": "/",
+          "proxy_connect_timeout_ms": 3000,
+          "proxy_headers": {},
+          "proxy_pass": "",
+          "proxy_read_timeout_ms": 30000,
+          "proxy_upstream": "",
+          "rate_limit_rps": 0,
+          "return_body": "",
+          "return_code": 0,
+          "root": "html",
+          "try_files": "$uri $uri/ /index.html",
+          "type": "static",
+          "websocket": false
+        }
+      ],
+      "name": "localhost:8080",
+      "rate_limit": {
+        "burst": 50,
+        "enabled": false,
+        "rate_per_sec": 100
+      },
+      "root": "html",
+      "server_names": [
+        "localhost",
+        "127.0.0.1",
+        "_"
+      ],
+      "ssl": false,
+      "ssl_cert_id": "default"
+    },
+    {
+      "autoindex": false,
+      "cache": {
+        "enabled": true,
+        "max_bytes": 33554432,
+        "ttl_sec": 30
+      },
+      "conn_limit": {
+        "enabled": false,
+        "max_conns": 200
+      },
+      "enabled": true,
+      "gzip": true,
+      "http_redirect_https": false,
+      "https_port": 8443,
+      "id": "n36",
+      "index": [
+        "index.html",
+        "index.htm"
+      ],
+      "listen_ip": "0.0.0.0",
+      "listen_port": 8443,
+      "locations": [
+        {
+          "add_headers": {},
+          "alias": "",
+          "allow_ips": {},
+          "autoindex": false,
+          "cache_ttl": 0,
+          "deny_ips": {},
+          "index": [
+            "index.html",
+            "index.htm"
+          ],
+          "match_type": "exact",
+          "path": "/nginx_status",
+          "proxy_connect_timeout_ms": 3000,
+          "proxy_headers": {},
+          "proxy_pass": "",
+          "proxy_read_timeout_ms": 30000,
+          "proxy_upstream": "",
+          "rate_limit_rps": 0,
+          "return_body": "",
+          "return_code": 0,
+          "root": "",
+          "try_files": "",
+          "type": "status",
+          "websocket": false
+        },
+        {
+          "add_headers": {},
+          "alias": "",
+          "allow_ips": {},
+          "autoindex": false,
+          "cache_ttl": 0,
+          "deny_ips": {},
+          "index": [
+            "index.html",
+            "index.htm"
+          ],
+          "match_type": "prefix",
+          "path": "/api/",
+          "proxy_connect_timeout_ms": 3000,
+          "proxy_headers": {
+            "Connection": "upgrade",
+            "Upgrade": "$http_upgrade",
+            "X-Forwarded-For": "$proxy_add_x_forwarded_for",
+            "X-Forwarded-Proto": "https",
+            "X-Real-IP": "$remote_addr"
+          },
+          "proxy_pass": "http://backend_pool",
+          "proxy_read_timeout_ms": 30000,
+          "proxy_upstream": "",
+          "rate_limit_rps": 0,
+          "return_body": "",
+          "return_code": 0,
+          "root": "",
+          "try_files": "",
+          "type": "proxy",
+          "websocket": true
+        },
+        {
+          "add_headers": {
+            "Strict-Transport-Security": "max-age=31536000"
+          },
+          "alias": "",
+          "allow_ips": {},
+          "autoindex": true,
+          "cache_ttl": 0,
+          "deny_ips": {},
+          "index": [
+            "index.html",
+            "index.htm"
+          ],
+          "match_type": "prefix",
+          "path": "/",
+          "proxy_connect_timeout_ms": 3000,
+          "proxy_headers": {},
+          "proxy_pass": "",
+          "proxy_read_timeout_ms": 30000,
+          "proxy_upstream": "",
+          "rate_limit_rps": 0,
+          "return_body": "",
+          "return_code": 0,
+          "root": "html",
+          "try_files": "$uri $uri/ /index.html",
+          "type": "static",
+          "websocket": false
+        }
+      ],
+      "name": "localhost:8443",
+      "rate_limit": {
+        "burst": 50,
+        "enabled": false,
+        "rate_per_sec": 100
+      },
+      "root": "html",
+      "server_names": [
+        "localhost",
+        "127.0.0.1",
+        "_"
+      ],
+      "ssl": true,
+      "ssl_cert_id": "default"
+    }
+  ],
+  "ssl_certs": [
+    {
+      "alpn": "http/1.1",
+      "certFile": "conf/certs/default.crt",
+      "domains": [
+        "localhost",
+        "127.0.0.1"
+      ],
+      "id": "default",
+      "keyFile": "conf/certs/default.key",
+      "name": "Default Self-Signed (localhost)",
+      "password": "",
+      "pfxFile": ""
+    }
+  ],
+  "stream_servers": {},
+  "upstreams": [
+    {
+      "circuit_breaker": {
+        "enabled": true,
+        "error_threshold": 5,
+        "open_ms": 10000
+      },
+      "fallback": {
+        "backup_upstream": "",
+        "body": "{\"error\":\"service_unavailable\"}",
+        "content_type": "application/json; charset=utf-8",
+        "enabled": false,
+        "status": 503
+      },
+      "hash_key": "$remote_addr",
+      "health_check": {
+        "enabled": true,
+        "expected_status": 200,
+        "fall": 2,
+        "interval_ms": 0,
+        "path": "/health interval=3000m",
+        "protocol": "http",
+        "rise": 2,
+        "timeout_ms": 1200
+      },
+      "id": "up_backend_pool",
+      "keepalive": 32,
+      "lb": "round_robin",
+      "name": "backend_pool",
+      "nodes": [
+        {
+          "backup": false,
+          "down": false,
+          "fail_timeout": 10,
+          "host": "127.0.0.1",
+          "max_fails": 3,
+          "port": 18081,
+          "weight": 2
+        },
+        {
+          "backup": false,
+          "down": false,
+          "fail_timeout": 10,
+          "host": "127.0.0.1",
+          "max_fails": 3,
+          "port": 18082,
+          "weight": 1
+        },
+        {
+          "backup": true,
+          "down": false,
+          "fail_timeout": 10,
+          "host": "127.0.0.1",
+          "max_fails": 2,
+          "port": 18083,
+          "weight": 1
+        }
+      ],
+      "proxy_next_upstream": [
+        "error",
+        "timeout",
+        "http_502",
+        "http_503",
+        "http_504"
+      ],
+      "type": "http"
+    },
+    {
+      "circuit_breaker": {
+        "enabled": false,
+        "error_threshold": 5,
+        "open_ms": 10000
+      },
+      "fallback": {
+        "backup_upstream": "",
+        "body": "{\"error\":\"service_unavailable\"}",
+        "content_type": "application/json; charset=utf-8",
+        "enabled": false,
+        "status": 503
+      },
+      "hash_key": "$remote_addr",
+      "health_check": {
+        "enabled": false,
+        "expected_status": 200,
+        "fall": 2,
+        "interval_ms": 3000,
+        "path": "/health",
+        "protocol": "tcp",
+        "rise": 2,
+        "timeout_ms": 1200
+      },
+      "id": "up_tcp_cluster",
+      "keepalive": 32,
+      "lb": "least_conn",
+      "name": "tcp_cluster",
+      "nodes": [
+        {
+          "backup": false,
+          "down": false,
+          "fail_timeout": 10,
+          "host": "127.0.0.1",
+          "max_fails": 3,
+          "port": 19001,
+          "weight": 1
+        },
+        {
+          "backup": true,
+          "down": false,
+          "fail_timeout": 10,
+          "host": "127.0.0.1",
+          "max_fails": 3,
+          "port": 19002,
+          "weight": 1
+        }
+      ],
+      "proxy_next_upstream": [
+        "error",
+        "timeout",
+        "http_502",
+        "http_503",
+        "http_504"
+      ],
+      "type": "stream"
+    }
+  ],
+  "version": 1
+}

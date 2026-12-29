@@ -1,0 +1,183 @@
+// DitNginx L4 Stream TCP / TLS Termination / ssl_preread SNI Passthrough Worker Entry
+import JSON;
+import ditnginx.upstream;
+import ditnginx.ssl;
+
+var CFG_SLOT_SIZE = 262144;
+var cfgLenAtom = sync.atomic("ditnginx:cfg_len", 0);
+var cfgLen0Atom = sync.atomic("ditnginx:cfg_len_0", 0);
+var cfgLen1Atom = sync.atomic("ditnginx:cfg_len_1", 0);
+var cfgGenAtom = sync.atomic("ditnginx:cfg_gen", 0);
+var cfgBuf = sync.buffer("ditnginx:cfg_json", CFG_SLOT_SIZE * 2);
+var logChan = sync.channel("ditnginx:log_ch", 8192);
+var aStreamConns = sync.atomic("ditnginx:stream_conns", 0);
+var aStreamIn = sync.atomic("ditnginx:stream_bytes_in", 0);
+var aStreamOut = sync.atomic("ditnginx:stream_bytes_out", 0);
+var aFailover = sync.atomic("ditnginx:failover_retries", 0);
+
+var isWin = (_OS == "windows");
+var resolvePath = function(baseDir, p) {
+    if(!p || #p == 0) return "";
+    if(isWin) {
+        if(string.match(p, "^[A-Za-z]\:") || string.startWith(p, "\\\\")) return io.fullpath(p);
+        return io.fullpath(io.joinpath(baseDir, string.trimleft(p, "/\\")));
+    }
+    if(string.startWith(p, "/")) return io.fullpath(p);
+    return io.fullpath(io.joinpath(baseDir, p));
+};
+
+var parseStreamCfg = function() {
+    for(tryIdx = 1; 4; 1) {
+        var gen = cfgGenAtom.get();
+        var slot = gen % 2;
+        var len = (slot == 0) ? cfgLen0Atom.get() : cfgLen1Atom.get();
+        var off = (slot == 0) ? 1 : (1 + CFG_SLOT_SIZE);
+        if(len <= 0) {
+            len = cfgLenAtom.get();
+            off = 1;
+        }
+        if(len <= 0 || len > CFG_SLOT_SIZE) return null;
+        var raw = cfgBuf.read(off, len);
+        if(cfgGenAtom.get() != gen) continue;
+        var okCfg, parsed = call(JSON.parse, JSON, raw);
+        if(okCfg && type(parsed) == "table") return parsed;
+    }
+    return null;
+};
+
+var cfg = parseStreamCfg();
+if(!cfg) return -1;
+
+var baseDir = cfg._baseDir || ".";
+var listenPort = WORKER_PORT;
+var router = ditnginx.upstream.UpstreamRouter(cfg.upstreams || {});
+
+var srvDef = null;
+if(cfg.stream_servers) {
+    for(i = 1; #cfg.stream_servers; 1) {
+        var s = cfg.stream_servers[i];
+        if(s.enabled !== false && (s.protocol || "tcp") == "tcp" && tonumber(s.listen_port) == listenPort) {
+            srvDef = s;
+            break;
+        }
+    }
+}
+if(!srvDef) return 0;
+
+var tlsCtx = null;
+if(srvDef.ssl && cfg.ssl_certs) {
+    for(i = 1; #cfg.ssl_certs; 1) {
+        var c = cfg.ssl_certs[i];
+        if(c.id == (srvDef.ssl_cert_id || "default")) {
+            var opts = { server = true };
+            if(c.pfxFile && #c.pfxFile > 0) {
+                opts.pfxFile = resolvePath(baseDir, c.pfxFile);
+                if(c.password) opts.password = c.password;
+            } else {
+                opts.certFile = resolvePath(baseDir, c.certFile);
+                opts.keyFile = resolvePath(baseDir, c.keyFile);
+            }
+            tlsCtx = aio.tlsContext(opts);
+            break;
+        }
+    }
+}
+
+var resolveUpstreamForSni = function(sni) {
+    if(sni && #sni > 0 && srvDef.sni_routes) {
+        for(i = 1; #srvDef.sni_routes; 1) {
+            var r = srvDef.sni_routes[i];
+            if(r.sni && r.upstream && ditnginx.ssl.matchSniDomain(r.sni, sni)) {
+                return r.upstream;
+            }
+        }
+    }
+    return srvDef.proxy_upstream;
+};
+
+var relayTcp = function(c, upConn) {
+    var closed = false;
+    aio.spawn(function() {
+        while(!closed) {
+            var d = c.recv(32768);
+            if(!d) break;
+            var s = upConn.send(d);
+            if(!s || s < 0) break;
+            aStreamIn.add(#d);
+        }
+        closed = true;
+        upConn.close();
+    });
+    while(!closed) {
+        var d = upConn.recv(32768);
+        if(!d) break;
+        var s = c.send(d);
+        if(!s || s < 0) break;
+        aStreamOut.add(#d);
+    }
+    closed = true;
+    c.close();
+    upConn.close();
+};
+
+var handleStreamConn = function(c) {
+    aStreamConns.add(1);
+    var remoteIp = c.remoteAddr() || "0.0.0.0";
+    var upName = srvDef.proxy_upstream;
+
+    if(srvDef.ssl && tlsCtx) {
+        var ok = c.acceptTls({ context = tlsCtx });
+        if(!ok) { c.close(); return; }
+    } elseif(srvDef.ssl_preread) {
+        var peeked = c.peek(4096);
+        if(peeked) {
+            var ch, chErr, needBytes = aio.parseClientHello(peeked);
+            if(!ch && chErr == "incomplete" && needBytes && needBytes > #peeked && needBytes <= 18432) {
+                peeked = c.peek(needBytes, true);
+                if(peeked) ch = aio.parseClientHello(peeked);
+            }
+            if(ch && ch.sni) {
+                upName = resolveUpstreamForSni(ch.sni);
+                logChan.trySend("A|[STREAM] " ++ remoteIp ++ " ssl_preread sni=" ++ ch.sni ++ " -> " ++ tostring(upName));
+            }
+        }
+    }
+
+    if(!upName || #upName == 0 || !router.upstreams[upName]) {
+        c.close();
+        return;
+    }
+
+    var tried = {};
+    var maxTries = math.max(1, #(router.upstreams[upName].nodes || {}));
+    for(attempt = 1; maxTries; 1) {
+        var node = router.selectNode(upName, remoteIp, tried);
+        if(!node) break;
+        tried[node.idx] = true;
+        router.acquireNode(node);
+
+        var upConn = aio.connect(node.host, node.port);
+        if(!upConn) {
+            router.releaseNode(node);
+            router.recordFailure(upName, node);
+            aFailover.add(1);
+            continue;
+        }
+        router.recordSuccess(upName, node);
+        logChan.trySend("A|[STREAM] " ++ remoteIp ++ " -> " ++ node.host ++ ":" ++ node.port ++ " (" ++ upName ++ ")");
+        relayTcp(c, upConn);
+        router.releaseNode(node);
+        return;
+    }
+    logChan.trySend("E|[STREAM] All upstreams failed for " ++ upName);
+    c.close();
+};
+
+aio.run(function() {
+    while(true) {
+        var c = WORKER_SRV.accept();
+        if(!c) break;
+        aio.spawn(handleStreamConn, c);
+    }
+});
+return 0;

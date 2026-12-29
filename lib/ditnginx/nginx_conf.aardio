@@ -1,0 +1,595 @@
+// Standard nginx.conf Parser & Exporter for DitNginx
+import ditnginx.config;
+
+namespace ditnginx.nginx_conf;
+var io, string, table, math, type, tostring, tonumber, ditnginx =
+    ..io, ..string, ..table, ..math, ..type, ..tostring, ..tonumber, ..ditnginx;
+
+// Strip `#` comments outside quotes and tokenize nginx.conf into words, `{`, `}`, `;`
+var tokenize = function(text) {
+    var tokens = {};
+    var n = #text;
+    var i = 1;
+    while(i <= n) {
+        var c = string.slice(text, i, i);
+        if(c == " " || c == '\t' || c == '\r' || c == '\n') {
+            i += 1;
+        } elseif(c == "#") {
+            while(i <= n) {
+                var ch = string.slice(text, i, i);
+                if(ch == '\n') break;
+                i += 1;
+            }
+        } elseif(c == "{" || c == "}" || c == ";") {
+            table.push(tokens, c);
+            i += 1;
+        } elseif(c == '"' || c == "'") {
+            var q = c;
+            i += 1;
+            var parts = {};
+            while(i <= n) {
+                var ch = string.slice(text, i, i);
+                if(ch == '\\' && i < n) {
+                    i += 1;
+                    table.push(parts, string.slice(text, i, i));
+                } elseif(ch == q) {
+                    i += 1;
+                    break;
+                } else {
+                    table.push(parts, ch);
+                }
+                i += 1;
+            }
+            table.push(tokens, string.join(parts, ""));
+        } else {
+            var j = i;
+            while(j <= n) {
+                var ch = string.slice(text, j, j);
+                if(ch == " " || ch == '\t' || ch == '\r' || ch == '\n' || ch == "{" || ch == "}" || ch == ";" || ch == "#") {
+                    break;
+                }
+                j += 1;
+            }
+            table.push(tokens, string.slice(text, i, j - 1));
+            i = j;
+        }
+    }
+    return tokens;
+};
+
+var parseBlock;
+parseBlock = function(tokens, pos, n) {
+    var stmts = {};
+    while(pos <= n) {
+        var tok = tokens[pos];
+        if(tok == "}") {
+            return stmts, pos + 1;
+        }
+        var args = {};
+        while(pos <= n) {
+            var t = tokens[pos];
+            if(t == ";") {
+                pos += 1;
+                if(#args > 0) table.push(stmts, { name = args[1], args = table.slice(args, 2), block = null });
+                break;
+            } elseif(t == "{") {
+                pos += 1;
+                var child;
+                child, pos = parseBlock(tokens, pos, n);
+                if(#args > 0) table.push(stmts, { name = args[1], args = table.slice(args, 2), block = child });
+                break;
+            } elseif(t == "}") {
+                if(#args > 0) table.push(stmts, { name = args[1], args = table.slice(args, 2), block = null });
+                return stmts, pos + 1;
+            } else {
+                table.push(args, t);
+                pos += 1;
+            }
+        }
+    }
+    return stmts, pos;
+};
+
+var parseSizeBytes = function(s) {
+    if(!s) return 0;
+    s = string.lower(string.trim(tostring(s)));
+    var num = tonumber(string.match(s, "^(%d+)"));
+    if(!num) return 0;
+    if(string.endWith(s, "g")) return num * 1024 * 1024 * 1024;
+    if(string.endWith(s, "m")) return num * 1024 * 1024;
+    if(string.endWith(s, "k")) return num * 1024;
+    return num;
+};
+
+var parseTimeSec = function(s) {
+    if(!s) return 0;
+    s = string.lower(string.trim(tostring(s)));
+    var num = tonumber(string.match(s, "^(%d+)"));
+    if(!num) return 0;
+    if(string.endWith(s, "ms")) return math.max(1, math.floor(num / 1000));
+    if(string.endWith(s, "m")) return num * 60;
+    if(string.endWith(s, "h")) return num * 3600;
+    return num;
+};
+
+var parseHostPort = function(addr, defPort) {
+    var s = string.trim(addr || "");
+    s = string.replace(s, "^https?://", "");
+    var slash = string.indexOf(s, "/");
+    if(slash) s = string.slice(s, 1, slash - 1);
+    var colon = string.lastIndexOf(s, ":");
+    if(colon) {
+        var h = string.slice(s, 1, colon - 1);
+        var p = tonumber(string.slice(s, colon + 1));
+        return (#h > 0 ? h : "127.0.0.1"), (p || defPort || 80);
+    }
+    return (#s > 0 ? s : "127.0.0.1"), (defPort || 80);
+};
+
+var parseUpstreamBlock = function(name, stmts, upType) {
+    var u = {
+        id = "up_" ++ name;
+        name = name;
+        type = upType || "http";
+        lb = "round_robin";
+        hash_key = "$remote_addr";
+        keepalive = 32;
+        proxy_next_upstream = { "error", "timeout", "http_502", "http_503", "http_504" };
+        health_check = {
+            enabled = true;
+            protocol = (upType == "stream") ? "tcp" : "http";
+            path = "/";
+            interval_ms = 5000;
+            timeout_ms = 1500;
+            fall = 3;
+            rise = 2;
+            expected_status = 200;
+        };
+        circuit_breaker = { enabled = true, error_threshold = 5, open_ms = 10000 };
+        fallback = { enabled = false, status = 503, content_type = "text/plain", body = "503 Service Unavailable", backup_upstream = "" };
+        nodes = {};
+    };
+    for(i = 1; #stmts; 1) {
+        var st = stmts[i];
+        var nm = string.lower(st.name);
+        if(nm == "least_conn") {
+            u.lb = "least_conn";
+        } elseif(nm == "ip_hash") {
+            u.lb = "ip_hash";
+        } elseif(nm == "random") {
+            u.lb = "random";
+        } elseif(nm == "hash") {
+            u.lb = "hash_consistent";
+            u.hash_key = st.args[1] || "$remote_addr";
+        } elseif(nm == "keepalive") {
+            u.keepalive = tonumber(st.args[1]) || 32;
+        } elseif(nm == "server" && #st.args >= 1) {
+            var h, p = parseHostPort(st.args[1], (upType == "stream") ? 80 : 80);
+            var node = { host = h, port = p, weight = 1, max_fails = 3, fail_timeout = 10, backup = false, down = false };
+            for(ai = 2; #st.args; 1) {
+                var a = st.args[ai];
+                if(a == "backup") node.backup = true;
+                elseif(a == "down") node.down = true;
+                elseif(string.startWith(a, "weight=")) node.weight = tonumber(string.slice(a, 8)) || 1;
+                elseif(string.startWith(a, "max_fails=")) node.max_fails = tonumber(string.slice(a, 11)) || 3;
+                elseif(string.startWith(a, "fail_timeout=")) node.fail_timeout = parseTimeSec(string.slice(a, 14)) || 10;
+            }
+            table.push(u.nodes, node);
+        }
+    }
+    return u;
+};
+
+var parseLocationBlock = function(args, stmts) {
+    var matchType = "prefix";
+    var path = "/";
+    if(#args == 1) {
+        path = args[1];
+    } elseif(#args >= 2) {
+        var mod = args[1];
+        path = args[2];
+        if(mod == "=") matchType = "exact";
+        elseif(mod == "^~") matchType = "prefix_stop";
+        elseif(mod == "~") matchType = "regex";
+        elseif(mod == "~*") matchType = "regex_ci";
+    }
+    var loc = {
+        match_type = matchType;
+        path = path;
+        type = "static";
+        root = "";
+        alias = "";
+        index = { "index.html", "index.htm" };
+        try_files = "";
+        autoindex = false;
+        proxy_pass = "";
+        proxy_upstream = "";
+        websocket = false;
+        proxy_connect_timeout_ms = 3000;
+        proxy_read_timeout_ms = 30000;
+        proxy_headers = {};
+        add_headers = {};
+        allow_ips = {};
+        deny_ips = {};
+        return_code = 0;
+        return_body = "";
+        cache_ttl = 0;
+    };
+    for(i = 1; #stmts; 1) {
+        var st = stmts[i];
+        var nm = string.lower(st.name);
+        if(nm == "root" && st.args[1]) {
+            loc.root = st.args[1];
+        } elseif(nm == "alias" && st.args[1]) {
+            loc.alias = st.args[1];
+        } elseif(nm == "index" && #st.args > 0) {
+            loc.index = st.args;
+        } elseif(nm == "try_files" && #st.args > 0) {
+            loc.try_files = string.join(st.args, " ");
+        } elseif(nm == "autoindex") {
+            loc.autoindex = (string.lower(st.args[1] || "") == "on");
+        } elseif(nm == "stub_status") {
+            loc.type = "status";
+        } elseif(nm == "proxy_pass" && st.args[1]) {
+            loc.type = "proxy";
+            loc.proxy_pass = st.args[1];
+            var target = string.replace(st.args[1], "^https?://", "");
+            var sl = string.indexOf(target, "/");
+            if(sl) target = string.slice(target, 1, sl - 1);
+            if(!string.indexOf(target, ":")) loc.proxy_upstream = target;
+        } elseif(nm == "proxy_set_header" && #st.args >= 2) {
+            loc.proxy_headers[st.args[1]] = st.args[2];
+            if(string.lower(st.args[1]) == "upgrade") loc.websocket = true;
+        } elseif(nm == "add_header" && #st.args >= 2) {
+            loc.add_headers[st.args[1]] = st.args[2];
+        } elseif(nm == "proxy_connect_timeout" && st.args[1]) {
+            loc.proxy_connect_timeout_ms = parseTimeSec(st.args[1]) * 1000;
+        } elseif(nm == "proxy_read_timeout" && st.args[1]) {
+            loc.proxy_read_timeout_ms = parseTimeSec(st.args[1]) * 1000;
+        } elseif(nm == "return" && st.args[1]) {
+            loc.type = "return";
+            loc.return_code = tonumber(st.args[1]) || 200;
+            loc.return_body = st.args[2] || "";
+        } elseif(nm == "rewrite" && #st.args >= 2) {
+            loc.rewrite = { pattern = st.args[1], replacement = st.args[2], flag = st.args[3] || "last" };
+        } elseif(nm == "allow" && st.args[1]) {
+            table.push(loc.allow_ips, st.args[1]);
+        } elseif(nm == "deny" && st.args[1]) {
+            table.push(loc.deny_ips, st.args[1]);
+        }
+    }
+    return loc;
+};
+
+importNginxConf = function(baseDir, confText, existingCfg) {
+    var cfg = existingCfg ? table.clone(existingCfg) : ditnginx.config.defaultConfig(baseDir);
+    var tokens = tokenize(confText || "");
+    var rootStmts = parseBlock(tokens, 1, #tokens);
+
+    var newHttpSrvs = {};
+    var newStreamSrvs = {};
+    var newUpstreams = {};
+    var certIdx = 1;
+    var sslCerts = {};
+
+    for(i = 1; #rootStmts; 1) {
+        var st = rootStmts[i];
+        var nm = string.lower(st.name);
+        if(nm == "worker_processes" && st.args[1]) {
+            cfg.global.worker_processes = st.args[1];
+        } elseif(nm == "events" && st.block) {
+            for(ei = 1; #st.block; 1) {
+                if(string.lower(st.block[ei].name) == "worker_connections" && st.block[ei].args[1]) {
+                    cfg.global.worker_connections = tonumber(st.block[ei].args[1]) || 4096;
+                }
+            }
+        } elseif(nm == "http" && st.block) {
+            for(hi = 1; #st.block; 1) {
+                var hst = st.block[hi];
+                var hnm = string.lower(hst.name);
+                if(hnm == "gzip") {
+                    cfg.global.gzip = (string.lower(hst.args[1] || "") == "on");
+                } elseif(hnm == "gzip_min_length" && hst.args[1]) {
+                    cfg.global.gzip_min_length = parseSizeBytes(hst.args[1]);
+                } elseif(hnm == "gzip_comp_level" && hst.args[1]) {
+                    cfg.global.gzip_comp_level = tonumber(hst.args[1]) || 5;
+                } elseif(hnm == "keepalive_timeout" && hst.args[1]) {
+                    cfg.global.keepalive_timeout = parseTimeSec(hst.args[1]);
+                } elseif(hnm == "client_max_body_size" && hst.args[1]) {
+                    cfg.global.client_max_body_size = parseSizeBytes(hst.args[1]);
+                } elseif(hnm == "upstream" && hst.args[1] && hst.block) {
+                    table.push(newUpstreams, parseUpstreamBlock(hst.args[1], hst.block, "http"));
+                } elseif(hnm == "server" && hst.block) {
+                    var srv = {
+                        id = "srv_http_" ++ (#newHttpSrvs + 1);
+                        name = "Imported HTTP Server #" ++ (#newHttpSrvs + 1);
+                        enabled = true;
+                        listen_ip = "0.0.0.0";
+                        listen_port = 80;
+                        ssl = false;
+                        ssl_cert_id = "default";
+                        server_names = { "_" };
+                        root = "html";
+                        index = { "index.html", "index.htm" };
+                        autoindex = false;
+                        gzip = cfg.global.gzip;
+                        rate_limit = { enabled = false, rate_per_sec = 100, burst = 50 };
+                        conn_limit = { enabled = false, max_conns = 200 };
+                        cache = { enabled = true, ttl_sec = 30, max_bytes = 33554432 };
+                        locations = {};
+                    };
+                    var certF = "";
+                    var keyF = "";
+                    for(si = 1; #hst.block; 1) {
+                        var sst = hst.block[si];
+                        var snm = string.lower(sst.name);
+                        if(snm == "listen" && sst.args[1]) {
+                            var ip, p = parseHostPort(sst.args[1], 80);
+                            if(!string.indexOf(sst.args[1], ":")) {
+                                ip = "0.0.0.0";
+                                p = tonumber(sst.args[1]) || 80;
+                            }
+                            srv.listen_ip = ip;
+                            srv.listen_port = p;
+                            for(ai = 2; #sst.args; 1) {
+                                if(string.lower(sst.args[ai]) == "ssl") srv.ssl = true;
+                            }
+                        } elseif(snm == "server_name" && #sst.args > 0) {
+                            srv.server_names = sst.args;
+                            srv.name = sst.args[1] ++ ":" ++ srv.listen_port;
+                        } elseif(snm == "root" && sst.args[1]) {
+                            srv.root = sst.args[1];
+                        } elseif(snm == "index" && #sst.args > 0) {
+                            srv.index = sst.args;
+                        } elseif(snm == "ssl_certificate" && sst.args[1]) {
+                            certF = sst.args[1];
+                            srv.ssl = true;
+                        } elseif(snm == "ssl_certificate_key" && sst.args[1]) {
+                            keyF = sst.args[1];
+                        } elseif(snm == "location" && sst.block) {
+                            table.push(srv.locations, parseLocationBlock(sst.args, sst.block));
+                        }
+                    }
+                    if(#certF > 0 && #keyF > 0) {
+                        var cid = "imported_cert_" ++ certIdx;
+                        certIdx += 1;
+                        table.push(sslCerts, {
+                            id = cid;
+                            name = "Imported (" ++ string.join(srv.server_names, ", ") ++ ")";
+                            domains = srv.server_names;
+                            certFile = certF;
+                            keyFile = keyF;
+                            alpn = "http/1.1";
+                        });
+                        srv.ssl_cert_id = cid;
+                    }
+                    if(#srv.locations == 0) {
+                        table.push(srv.locations, {
+                            match_type = "prefix", path = "/", type = "static",
+                            root = srv.root, index = srv.index, autoindex = srv.autoindex
+                        });
+                    }
+                    table.push(newHttpSrvs, srv);
+                }
+            }
+        } elseif(nm == "stream" && st.block) {
+            for(si = 1; #st.block; 1) {
+                var sst = st.block[si];
+                var snm = string.lower(sst.name);
+                if(snm == "upstream" && sst.args[1] && sst.block) {
+                    table.push(newUpstreams, parseUpstreamBlock(sst.args[1], sst.block, "stream"));
+                } elseif(snm == "server" && sst.block) {
+                    var ssrv = {
+                        id = "stream_" ++ (#newStreamSrvs + 1);
+                        name = "Imported Stream #" ++ (#newStreamSrvs + 1);
+                        enabled = true;
+                        listen_ip = "0.0.0.0";
+                        listen_port = 9000;
+                        protocol = "tcp";
+                        ssl = false;
+                        ssl_cert_id = "default";
+                        ssl_preread = false;
+                        proxy_upstream = "";
+                        proxy_timeout_sec = 30;
+                        connect_timeout_ms = 2000;
+                        sni_routes = {};
+                    };
+                    for(bi = 1; #sst.block; 1) {
+                        var bst = sst.block[bi];
+                        var bnm = string.lower(bst.name);
+                        if(bnm == "listen" && bst.args[1]) {
+                            var ip, p = parseHostPort(bst.args[1], 9000);
+                            if(!string.indexOf(bst.args[1], ":")) { ip = "0.0.0.0"; p = tonumber(bst.args[1]) || 9000; }
+                            ssrv.listen_ip = ip;
+                            ssrv.listen_port = p;
+                            for(ai = 2; #bst.args; 1) {
+                                var fl = string.lower(bst.args[ai]);
+                                if(fl == "udp") ssrv.protocol = "udp";
+                                elseif(fl == "ssl") ssrv.ssl = true;
+                            }
+                        } elseif(bnm == "ssl_preread") {
+                            ssrv.ssl_preread = (string.lower(bst.args[1] || "") == "on");
+                        } elseif(bnm == "proxy_pass" && bst.args[1]) {
+                            ssrv.proxy_upstream = bst.args[1];
+                        } elseif(bnm == "proxy_timeout" && bst.args[1]) {
+                            ssrv.proxy_timeout_sec = parseTimeSec(bst.args[1]) || 30;
+                        } elseif(bnm == "proxy_connect_timeout" && bst.args[1]) {
+                            ssrv.connect_timeout_ms = parseTimeSec(bst.args[1]) * 1000;
+                        }
+                    }
+                    table.push(newStreamSrvs, ssrv);
+                }
+            }
+        }
+    }
+
+    if(#newUpstreams > 0) cfg.upstreams = newUpstreams;
+    if(#newHttpSrvs > 0) cfg.http_servers = newHttpSrvs;
+    if(#newStreamSrvs > 0) cfg.stream_servers = newStreamSrvs;
+    if(#sslCerts > 0) {
+        for(i = 1; #sslCerts; 1) table.push(cfg.ssl_certs, sslCerts[i]);
+    }
+    return ditnginx.config.normalize(baseDir, cfg);
+};
+
+exportNginxConf = function(cfg) {
+    var lines = {};
+    var g = cfg.global || {};
+    table.push(lines, "# Generated by DitNginx 2.0 (DIT Multi-Core IOCP Runtime)");
+    table.push(lines, "worker_processes  " ++ tostring(g.worker_processes || "auto") ++ ";");
+    table.push(lines, "");
+    table.push(lines, "events {");
+    table.push(lines, "    worker_connections  " ++ tostring(g.worker_connections || 4096) ++ ";");
+    table.push(lines, "}");
+    table.push(lines, "");
+
+    var certById = {};
+    if(cfg.ssl_certs) {
+        for(i = 1; #cfg.ssl_certs; 1) certById[cfg.ssl_certs[i].id] = cfg.ssl_certs[i];
+    }
+
+    // HTTP block
+    table.push(lines, "http {");
+    table.push(lines, "    keepalive_timeout  " ++ tostring(g.keepalive_timeout || 65) ++ "s;");
+    table.push(lines, "    client_max_body_size " ++ tostring(math.floor((g.client_max_body_size || 10485760) / (1024 * 1024))) ++ "m;");
+    table.push(lines, "    gzip  " ++ (g.gzip ? "on" : "off") ++ ";");
+    table.push(lines, "    gzip_min_length " ++ tostring(g.gzip_min_length || 256) ++ ";");
+    table.push(lines, "    gzip_comp_level " ++ tostring(g.gzip_comp_level || 5) ++ ";");
+    table.push(lines, "");
+
+    if(cfg.upstreams) {
+        for(i = 1; #cfg.upstreams; 1) {
+            var u = cfg.upstreams[i];
+            if((u.type || "http") != "http") continue;
+            table.push(lines, "    upstream " ++ u.name ++ " {");
+            if(u.lb == "least_conn") table.push(lines, "        least_conn;");
+            elseif(u.lb == "ip_hash") table.push(lines, "        ip_hash;");
+            elseif(u.lb == "hash_consistent") table.push(lines, "        hash " ++ (u.hash_key || "$remote_addr") ++ " consistent;");
+            elseif(u.lb == "random") table.push(lines, "        random;");
+            if(u.keepalive && u.keepalive > 0) table.push(lines, "        keepalive " ++ tostring(u.keepalive) ++ ";");
+            if(u.nodes) {
+                for(ni = 1; #u.nodes; 1) {
+                    var nd = u.nodes[ni];
+                    var s = "        server " ++ nd.host ++ ":" ++ tostring(nd.port);
+                    if(nd.weight && nd.weight != 1) s = s ++ " weight=" ++ tostring(nd.weight);
+                    if(nd.max_fails && nd.max_fails != 3) s = s ++ " max_fails=" ++ tostring(nd.max_fails);
+                    if(nd.fail_timeout && nd.fail_timeout != 10) s = s ++ " fail_timeout=" ++ tostring(nd.fail_timeout) ++ "s";
+                    if(nd.backup) s = s ++ " backup";
+                    if(nd.down) s = s ++ " down";
+                    table.push(lines, s ++ ";");
+                }
+            }
+            if(u.health_check && u.health_check.enabled) {
+                table.push(lines, "        # ditnginx_health_check protocol=" ++ (u.health_check.protocol || "http") ++ " path=" ++ (u.health_check.path || "/") ++ " interval=" ++ tostring(u.health_check.interval_ms || 3000) ++ "ms;");
+            }
+            if(u.circuit_breaker && u.circuit_breaker.enabled) {
+                table.push(lines, "        # ditnginx_circuit_breaker threshold=" ++ tostring(u.circuit_breaker.error_threshold || 5) ++ " open_ms=" ++ tostring(u.circuit_breaker.open_ms || 10000) ++ ";");
+            }
+            table.push(lines, "    }");
+            table.push(lines, "");
+        }
+    }
+
+    if(cfg.http_servers) {
+        for(i = 1; #cfg.http_servers; 1) {
+            var s = cfg.http_servers[i];
+            if(s.enabled === false) continue;
+            table.push(lines, "    server {");
+            var lp = ((s.listen_ip && s.listen_ip != "0.0.0.0") ? (s.listen_ip ++ ":") : "") ++ tostring(s.listen_port || 80);
+            if(s.ssl) lp = lp ++ " ssl";
+            table.push(lines, "        listen       " ++ lp ++ ";");
+            table.push(lines, "        server_name  " ++ string.join(s.server_names || { "_" }, " ") ++ ";");
+            if(s.ssl) {
+                var crt = certById[s.ssl_cert_id || "default"];
+                if(crt) {
+                    if(crt.certFile && #crt.certFile > 0) table.push(lines, "        ssl_certificate      " ++ crt.certFile ++ ";");
+                    if(crt.keyFile && #crt.keyFile > 0) table.push(lines, "        ssl_certificate_key  " ++ crt.keyFile ++ ";");
+                }
+            }
+            if(s.locations) {
+                for(li = 1; #s.locations; 1) {
+                    var loc = s.locations[li];
+                    var mod = "";
+                    if(loc.match_type == "exact") mod = "= ";
+                    elseif(loc.match_type == "prefix_stop") mod = "^~ ";
+                    elseif(loc.match_type == "regex") mod = "~ ";
+                    elseif(loc.match_type == "regex_ci") mod = "~* ";
+                    table.push(lines, "        location " ++ mod ++ (loc.path || "/") ++ " {");
+                    if(loc.type == "status") {
+                        table.push(lines, "            stub_status;");
+                    } elseif(loc.type == "return") {
+                        table.push(lines, '            return ' ++ tostring(loc.return_code || 200) ++ ' "' ++ (loc.return_body || "") ++ '";');
+                    } elseif(loc.type == "proxy") {
+                        var pp = loc.proxy_pass;
+                        if(!pp || #pp == 0) pp = "http://" ++ (loc.proxy_upstream || "backend");
+                        table.push(lines, "            proxy_pass " ++ pp ++ ";");
+                        if(loc.websocket) {
+                            table.push(lines, "            proxy_set_header Upgrade $http_upgrade;");
+                            table.push(lines, '            proxy_set_header Connection "upgrade";');
+                        }
+                        if(loc.proxy_headers) {
+                            for(hk, hv in loc.proxy_headers) {
+                                table.push(lines, "            proxy_set_header " ++ hk ++ " " ++ hv ++ ";");
+                            }
+                        }
+                    } else {
+                        if(loc.root && #loc.root > 0) table.push(lines, "            root   " ++ loc.root ++ ";");
+                        if(loc.index && #loc.index > 0) table.push(lines, "            index  " ++ string.join(loc.index, " ") ++ ";");
+                        if(loc.try_files && #loc.try_files > 0) table.push(lines, "            try_files " ++ loc.try_files ++ ";");
+                        if(loc.autoindex) table.push(lines, "            autoindex on;");
+                    }
+                    if(loc.add_headers) {
+                        for(hk, hv in loc.add_headers) {
+                            table.push(lines, '            add_header ' ++ hk ++ ' "' ++ hv ++ '";');
+                        }
+                    }
+                    table.push(lines, "        }");
+                }
+            }
+            table.push(lines, "    }");
+            table.push(lines, "");
+        }
+    }
+    table.push(lines, "}");
+    table.push(lines, "");
+
+    // Stream block
+    if((cfg.stream_servers && #cfg.stream_servers > 0)) {
+        table.push(lines, "stream {");
+        if(cfg.upstreams) {
+            for(i = 1; #cfg.upstreams; 1) {
+                var u = cfg.upstreams[i];
+                if(u.type != "stream") continue;
+                table.push(lines, "    upstream " ++ u.name ++ " {");
+                if(u.lb == "least_conn") table.push(lines, "        least_conn;");
+                elseif(u.lb == "hash_consistent") table.push(lines, "        hash " ++ (u.hash_key || "$remote_addr") ++ " consistent;");
+                if(u.nodes) {
+                    for(ni = 1; #u.nodes; 1) {
+                        var nd = u.nodes[ni];
+                        var s = "        server " ++ nd.host ++ ":" ++ tostring(nd.port);
+                        if(nd.weight && nd.weight != 1) s = s ++ " weight=" ++ tostring(nd.weight);
+                        if(nd.backup) s = s ++ " backup";
+                        if(nd.down) s = s ++ " down";
+                        table.push(lines, s ++ ";");
+                    }
+                }
+                table.push(lines, "    }");
+            }
+        }
+        for(i = 1; #cfg.stream_servers; 1) {
+            var ss = cfg.stream_servers[i];
+            if(ss.enabled === false) continue;
+            table.push(lines, "    server {");
+            var lp = tostring(ss.listen_port || 9000);
+            if(ss.protocol == "udp") lp = lp ++ " udp";
+            if(ss.ssl) lp = lp ++ " ssl";
+            table.push(lines, "        listen     " ++ lp ++ ";");
+            if(ss.ssl_preread) table.push(lines, "        ssl_preread on;");
+            if(ss.proxy_upstream && #ss.proxy_upstream > 0) table.push(lines, "        proxy_pass " ++ ss.proxy_upstream ++ ";");
+            table.push(lines, "        proxy_timeout " ++ tostring(ss.proxy_timeout_sec || 30) ++ "s;");
+            table.push(lines, "    }");
+        }
+        table.push(lines, "}");
+    }
+    return string.join(lines, '\n');
+};

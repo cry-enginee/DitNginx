@@ -1,0 +1,114 @@
+// DitNginx High-Performance Cross-Platform L4 Stream (TCP / UDP / TLS / ssl_preread) Loader
+namespace ditnginx.stream_worker;
+var io, string, time, aio, sync, bundle, tostring, tonumber, ditnginx =
+    ..io, ..string, ..time, ..aio, ..sync, ..bundle, ..tostring, ..tonumber, ..ditnginx;
+
+getTcpWorkerCode = function(baseDir) {
+    if(bundle && bundle.exists) {
+        if(bundle.exists("stream_worker_entry.aardio")) {
+            return bundle.read("stream_worker_entry.aardio");
+        }
+        if(bundle.exists("lib/ditnginx/stream_worker_entry.aardio")) {
+            return bundle.read("lib/ditnginx/stream_worker_entry.aardio");
+        }
+    }
+    var p = io.joinpath(baseDir || ".", "lib", "ditnginx", "stream_worker_entry.aardio");
+    if(!io.exists(p) && io.searchFile) p = io.searchFile("ditnginx/stream_worker_entry.aardio") || p;
+    return string.load(p);
+};
+
+startUdpServer = function(srvDef, upstreams) {
+    import ditnginx.upstream;
+    var router = ditnginx.upstream.UpstreamRouter(upstreams);
+    var aUdpPkts = sync.atomic("ditnginx:udp_packets", 0);
+    var aStreamIn = sync.atomic("ditnginx:stream_bytes_in", 0);
+    var aStreamOut = sync.atomic("ditnginx:stream_bytes_out", 0);
+
+    var u = aio.udpBind(srvDef.listen_ip || "0.0.0.0", tonumber(srvDef.listen_port));
+    if(!u) return null, "failed to bind UDP port " ++ tostring(srvDef.listen_port);
+
+    var sessions = {};
+    var sessionCount = 0;
+    var MAX_UDP_SESSIONS = 4096;
+    var timeoutMs = (tonumber(srvDef.proxy_timeout_sec) || 30) * 1000;
+    var alive = true;
+
+    var evictExpiredSessions = function(now) {
+        for(k, s in sessions) {
+            if(s && (now - s.lastTick) > timeoutMs) {
+                sessions[k] = null;
+                sessionCount -= 1;
+                if(sessionCount < 0) sessionCount = 0;
+                s.upSock.close();
+            }
+        }
+    };
+
+    aio.spawn(function() {
+        while(alive) {
+            var pkt, cliIp, cliPort = u.recvFrom(65535);
+            if(!pkt) break;
+            aUdpPkts.add(1);
+            aStreamIn.add(#pkt);
+
+            var skey = tostring(cliIp) ++ ":" ++ tostring(cliPort);
+            var sess = sessions[skey];
+            if(!sess) {
+                if(sessionCount >= MAX_UDP_SESSIONS) {
+                    evictExpiredSessions(time.tick());
+                    if(sessionCount >= MAX_UDP_SESSIONS) continue;
+                }
+                var node = router.selectNode(srvDef.proxy_upstream, cliIp, null);
+                if(!node) continue;
+                var upSock = aio.udpBind("0.0.0.0", 0);
+                if(!upSock) continue;
+                sess = { upSock = upSock, host = node.host, port = node.port, cliIp = cliIp, cliPort = cliPort, lastTick = time.tick() };
+                sessions[skey] = sess;
+                sessionCount += 1;
+                var sRef = sess;
+                var kRef = skey;
+                aio.spawn(function() {
+                    while(alive && sessions[kRef]) {
+                        var resp = sRef.upSock.recvFrom(65535);
+                        if(!resp) break;
+                        sRef.lastTick = time.tick();
+                        aUdpPkts.add(1);
+                        aStreamOut.add(#resp);
+                        u.sendTo(sRef.cliIp, sRef.cliPort, resp);
+                    }
+                    if(sessions[kRef]) {
+                        sessions[kRef] = null;
+                        sessionCount -= 1;
+                        if(sessionCount < 0) sessionCount = 0;
+                    }
+                    sRef.upSock.close();
+                });
+            }
+            sess.lastTick = time.tick();
+            sess.upSock.sendTo(sess.host, sess.port, pkt);
+        }
+    });
+
+    aio.spawn(function() {
+        var ticks = 0;
+        while(alive) {
+            aio.sleep(250);
+            ticks += 1;
+            if(ticks < 20) continue;
+            ticks = 0;
+            evictExpiredSessions(time.tick());
+        }
+    });
+
+    return {
+        port = u.port();
+        stop = function() {
+            alive = false;
+            for(k, s in sessions) {
+                if(s && s.upSock) s.upSock.close();
+            }
+            sessions = {};
+            u.close();
+        };
+    };
+};

@@ -1,0 +1,532 @@
+// DitNginx Cross-Platform Admin REST API & Static Web Console Server (Same-Origin + Session Token Hardened)
+import JSON;
+import ditnginx.config;
+import ditnginx.nginx_conf;
+import ditnginx.nginx_ast;
+import ditnginx.ssl;
+
+namespace ditnginx.admin_api;
+var io, string, table, math, time, JSON, aio, sync, crypto, bundle, call, type, tostring, tonumber, ditnginx, _OS =
+    ..io, ..string, ..table, ..math, ..time, ..JSON, ..aio, ..sync, ..crypto, ..bundle, ..call, ..type, ..tostring, ..tonumber, ..ditnginx, .._OS;
+
+var isWin = (_OS == "windows");
+
+var MIME_MAP = {
+    [".html"] = "text/html; charset=utf-8";
+    [".css"]  = "text/css; charset=utf-8";
+    [".js"]   = "application/javascript; charset=utf-8";
+    [".json"] = "application/json; charset=utf-8";
+    [".svg"]  = "image/svg+xml";
+    [".png"]  = "image/png";
+    [".ico"]  = "image/x-icon";
+};
+
+var MAX_ADMIN_HEADER_BYTES = 32768;
+var MAX_ADMIN_BODY_BYTES = 4 * 1024 * 1024;
+
+var constEqStr = function(a, b) {
+    if(type(a) != "string" || type(b) != "string" || #a == 0 || #b == 0) return false;
+    if(crypto && crypto.constEq) return crypto.constEq(a, b);
+    return a == b;
+};
+
+var normSlash = function(p) {
+    var s = string.replace(io.fullpath(p) || "", "\\", "/");
+    if(#s > 1 && string.endWith(s, "/")) s = string.slice(s, 1, #s - 1);
+    if(isWin) s = string.lower(s);
+    return s;
+};
+
+var isPathWithinDir = function(baseDirPath, targetPath) {
+    if(!baseDirPath || !targetPath) return false;
+    var root = normSlash(baseDirPath);
+    var full = normSlash(targetPath);
+    if(#root == 0 || #full == 0) return false;
+    if(full == root) return true;
+    var prefix = (root == "/") ? "/" : (root ++ "/");
+    return string.startWith(full, prefix);
+};
+
+var resolveSafeConfPath = function(baseDir, inputPath) {
+    var confDir = io.fullpath(io.joinpath(baseDir, "conf"));
+    if(!inputPath || #string.trim(tostring(inputPath)) == 0) {
+        return io.joinpath(confDir, "nginx.conf");
+    }
+    var p = string.trim(tostring(inputPath));
+    for(i = 1; #p; 1) {
+        if(p[i] < 0x20) return null, "非法文件路径控制字符";
+    }
+    var resolved = ditnginx.config.resolvePath(baseDir, p);
+    if(!isPathWithinDir(confDir, resolved) || normSlash(resolved) == normSlash(confDir)) {
+        return null, "安全限制：仅允许访问项目 conf/ 目录内的配置文件";
+    }
+    if(!string.endWith(string.lower(resolved), ".conf")) {
+        return null, "安全限制：仅允许读写 .conf 配置文件";
+    }
+    return resolved;
+};
+
+var isSameOriginAllowed = function(req) {
+    var sfs = req.headers["sec-fetch-site"];
+    if(sfs && #sfs > 0) {
+        var low = string.lower(string.trim(sfs));
+        if(low != "same-origin" && low != "none") return false;
+    }
+    var origin = req.headers["origin"];
+    if(origin && #origin > 0) {
+        var oHost = string.lower(string.replace(string.trim(origin), "^https?://", ""));
+        var sl = string.indexOf(oHost, "/");
+        if(sl) oHost = string.slice(oHost, 1, sl - 1);
+        var reqHost = string.lower(string.trim(req.headers["host"] || ""));
+        if(#reqHost == 0 || oHost != reqHost) return false;
+    }
+    return true;
+};
+
+var checkAdminAuth = function(req, master, sessionToken) {
+    if(!isSameOriginAllowed(req)) return false, "Cross-origin Admin API access denied";
+    var tok = req.headers["x-ditnginx-token"];
+    if(!tok || #tok == 0) {
+        var auth = req.headers["authorization"] || "";
+        if(string.startWith(auth, "Bearer ")) tok = string.trim(string.slice(auth, 8));
+    }
+    if(!tok || #tok == 0) return false, "Missing X-DitNginx-Token authentication header";
+    if(constEqStr(tok, sessionToken)) return true;
+    var cfgTok = (master.cfg && master.cfg.global && master.cfg.global.admin_token) ? tostring(master.cfg.global.admin_token) : "";
+    if(#cfgTok > 0 && constEqStr(tok, cfgTok)) return true;
+    return false, "Invalid Admin API token";
+};
+
+var sendJson = function(c, code, obj, ka) {
+    var body = JSON.stringify(obj);
+    var reason = (code == 200) ? "OK" : ((code == 401) ? "Unauthorized" : ((code == 403) ? "Forbidden" : "Error"));
+    var head = aio.buildHttpResponseHead(code, reason, {
+        ["Content-Type"] = "application/json; charset=utf-8";
+        ["Cache-Control"] = "no-store";
+        ["X-Content-Type-Options"] = "nosniff";
+        ["X-Frame-Options"] = "DENY";
+    }, #body, ka);
+    c.send(head, body);
+};
+
+var sendFile = function(c, webDir, relPosix, sessionToken, ka) {
+    var fp = io.joinpath(webDir, relPosix);
+    var data = null;
+    if(isPathWithinDir(webDir, fp) && io.exists(fp) && !io.isDir(fp)) {
+        var f = io.open(fp, "rb");
+        data = f ? f.read(-1) : "";
+        if(f) f.close();
+    } elseif(bundle && bundle.exists) {
+        var cleanRel = string.trimleft(string.replace(relPosix, "\\", "/"), "/");
+        if(bundle.exists(cleanRel)) data = bundle.read(cleanRel);
+        elseif(bundle.exists("web/" ++ cleanRel)) data = bundle.read("web/" ++ cleanRel);
+    }
+    if(data === null) {
+        var b = "404 Not Found";
+        c.send(aio.buildHttpResponseHead(404, "Not Found", {
+            ["Content-Type"] = "text/plain; charset=utf-8";
+            ["X-Content-Type-Options"] = "nosniff";
+        }, #b, ka), b);
+        return;
+    }
+    var dot = string.lastIndexOf(relPosix, ".");
+    var ext = dot ? string.lower(string.slice(relPosix, dot)) : ".html";
+    var mime = MIME_MAP[ext] || "application/octet-stream";
+
+    // Inject per-boot CSRF/Session token into index.html for same-origin Web Console & WebView
+    if(ext == ".html" && sessionToken && #sessionToken > 0) {
+        var hp = string.indexOf(data, "</head>");
+        if(hp) {
+            var metaTag = '  <meta name="ditnginx-token" content="' ++ sessionToken ++ '" />\n</head>';
+            data = string.slice(data, 1, hp - 1) ++ metaTag ++ string.slice(data, hp + 7);
+        }
+    }
+
+    var head = aio.buildHttpResponseHead(200, "OK", {
+        ["Content-Type"] = mime;
+        ["Cache-Control"] = (ext == ".html") ? "no-store" : "no-cache";
+        ["X-Content-Type-Options"] = "nosniff";
+        ["X-Frame-Options"] = "SAMEORIGIN";
+    }, #data, ka);
+    c.send(head, data);
+};
+
+var runSelfBench = function(port, concurrency, rounds) {
+    var conc = math.max(1, math.min(32, tonumber(concurrency) || 8));
+    var rds = math.max(10, math.min(500, tonumber(rounds) || 100));
+    var pipe = 8;
+    var okCnt = 0;
+    var errCnt = 0;
+    var t0 = time.tick();
+    var req = 'GET / HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\n';
+    var batch = string.repeat(pipe, req);
+    var done = 0;
+
+    for(i = 1; conc; 1) {
+        aio.spawn(function() {
+            var cli = aio.connect("127.0.0.1", port);
+            if(!cli) {
+                errCnt += rds * pipe;
+                done += 1;
+                return;
+            }
+            for(r = 1; rds; 1) {
+                cli.send(batch);
+                var got = 0;
+                var acc = "";
+                while(got < pipe) {
+                    var d = cli.recv(16384);
+                    if(!d) break;
+                    acc = acc ++ d;
+                    var _, cnt = string.replace(acc, "HTTP/1.1 ", "");
+                    if(cnt >= pipe) { got = pipe; break; }
+                }
+                okCnt += got;
+                if(got < pipe) errCnt += (pipe - got);
+            }
+            cli.close();
+            done += 1;
+        });
+    }
+    while(done < conc) aio.sleep(5);
+    var dt = (time.tick() - t0) / 1000.0;
+    if(dt <= 0.001) dt = 0.001;
+    return {
+        port = port;
+        concurrency = conc;
+        requests = okCnt;
+        errors = errCnt;
+        elapsedSec = math.floor(dt * 1000) / 1000;
+        qps = math.floor(okCnt / dt);
+    };
+};
+
+start = function(master, host, port) {
+    var srv = aio.listen(host || "127.0.0.1", tonumber(port) || 9090, 128);
+    if(!srv) return null, "Failed to bind Admin UI port " ++ tostring(port);
+    var webDir = io.fullpath(io.joinpath(master.baseDir, "web"));
+    var sessionToken = master.adminToken;
+    if(!sessionToken || #sessionToken == 0) {
+        var rb = (crypto && crypto.randomBytes) ? crypto.randomBytes(16) : null;
+        if(rb && #rb > 0) {
+            var hx = {};
+            for(i = 1; #rb; 1) table.push(hx, string.format("%02x", rb[i]));
+            sessionToken = string.join(hx, "");
+        } else {
+            sessionToken = tostring(time.tick()) ++ "_ditnginx";
+        }
+        master.adminToken = sessionToken;
+    }
+    var alive = true;
+
+    aio.spawn(function() {
+        while(alive) {
+            var c = srv.accept();
+            if(!c) break;
+            aio.spawn(function() {
+                var buf = "";
+                while(alive) {
+                    var d = c.recv(16384);
+                    if(!d) break;
+                    buf = buf ++ d;
+                    while(true) {
+                        var req, boff = aio.parseHttpRequest(buf);
+                        if(req === null) {
+                            if(#buf > MAX_ADMIN_HEADER_BYTES) {
+                                sendJson(c, 431, { ok = false, error = "Header too large" }, false);
+                                c.close();
+                                return;
+                            }
+                            break;
+                        }
+                        if(req === false) { c.close(); return; }
+                        if(req.headers["transfer-encoding"] != null && req.headers["content-length"] != null) {
+                            sendJson(c, 400, { ok = false, error = "CL and TE conflict" }, false);
+                            c.close();
+                            return;
+                        }
+                        var cl = req.contentLength || 0;
+                        if(cl < 0 || cl > MAX_ADMIN_BODY_BYTES) {
+                            sendJson(c, 413, { ok = false, error = "Payload too large" }, false);
+                            c.close();
+                            return;
+                        }
+                        var endpos = boff + cl - 1;
+                        while(#buf < endpos) {
+                            var m = c.recv(16384);
+                            if(!m) { c.close(); return; }
+                            buf = buf ++ m;
+                        }
+                        var body = (cl > 0) ? string.slice(buf, boff, endpos) : "";
+                        buf = (#buf > endpos) ? string.slice(buf, endpos + 1) : "";
+
+                        var ka = req.keepAlive;
+                        var path = req.path || "/";
+
+                        if(req.method == "OPTIONS") {
+                            if(!isSameOriginAllowed(req)) {
+                                sendJson(c, 403, { ok = false, error = "Cross-origin preflight denied" }, false);
+                                c.close();
+                                return;
+                            }
+                            var h = aio.buildHttpResponseHead(204, "No Content", {
+                                ["Allow"] = "GET, POST, OPTIONS";
+                                ["Cache-Control"] = "no-store";
+                            }, 0, ka);
+                            c.send(h);
+                        } elseif(string.startWith(path, "/api/")) {
+                            var authed, authErr = checkAdminAuth(req, master, sessionToken);
+                            if(!authed) {
+                                var errCode = (string.indexOf(authErr || "", "Cross-origin") != null) ? 403 : 401;
+                                sendJson(c, errCode, { ok = false, error = authErr }, ka);
+                                if(!ka) { c.close(); return; }
+                                continue;
+                            }
+
+                            if(path == "/api/status") {
+                                sendJson(c, 200, master.getStatus(), ka);
+                            } elseif(path == "/api/config" && req.method == "GET") {
+                                sendJson(c, 200, { ok = true, config = master.cfg }, ka);
+                            } elseif(path == "/api/config" && req.method == "POST") {
+                                var okP, parsed = call(JSON.parse, JSON, body);
+                                if(!okP || type(parsed) != "table") {
+                                    sendJson(c, 400, { ok = false, errors = { "Invalid JSON body" } }, ka);
+                                } else {
+                                    var okR, errs, warns = master.reload(parsed, true);
+                                    sendJson(c, okR ? 200 : 400, { ok = okR, errors = errs, warns = warns, config = master.cfg }, ka);
+                                }
+                            } elseif(path == "/api/config/validate" && req.method == "POST") {
+                                var okP, parsed = call(JSON.parse, JSON, body);
+                                if(!okP || type(parsed) != "table") {
+                                    sendJson(c, 400, { ok = false, errors = { "Invalid JSON" } }, ka);
+                                } else {
+                                    var okV, errs, warns = ditnginx.config.validate(master.baseDir, parsed);
+                                    sendJson(c, 200, { ok = okV, errors = errs, warns = warns }, ka);
+                                }
+                            } elseif(path == "/api/nginx-conf/ast" && req.method == "GET") {
+                                var confPath = io.joinpath(master.baseDir, "conf", "nginx.conf");
+                                var rawTxt = io.exists(confPath) ? string.load(confPath) : "";
+                                if(!rawTxt || #string.trim(rawTxt) == 0) {
+                                    rawTxt = ditnginx.nginx_conf.exportNginxConf(master.cfg);
+                                    string.save(confPath, rawTxt);
+                                }
+                                var ast = ditnginx.nginx_ast.parse(rawTxt);
+                                sendJson(c, 200, { ok = true, path = confPath, raw = rawTxt, ast = ast }, ka);
+                            } elseif(path == "/api/nginx-conf/open-file" && req.method == "POST") {
+                                var okP, payload = call(JSON.parse, JSON, body);
+                                var reqFp = (okP && payload && payload.path) ? string.trim(tostring(payload.path)) : "";
+                                var safeFp, fpErr = resolveSafeConfPath(master.baseDir, reqFp);
+                                if(!safeFp) {
+                                    sendJson(c, 403, { ok = false, error = fpErr }, ka);
+                                } elseif(!io.exists(safeFp) || io.isDir(safeFp)) {
+                                    sendJson(c, 404, { ok = false, error = "文件不存在: " ++ safeFp }, ka);
+                                } else {
+                                    var rawTxt = string.load(safeFp) || "";
+                                    var ast = ditnginx.nginx_ast.parse(rawTxt);
+                                    sendJson(c, 200, { ok = true, path = safeFp, raw = rawTxt, ast = ast }, ka);
+                                }
+                            } elseif(path == "/api/nginx-conf/parse" && req.method == "POST") {
+                                var okP, payload = call(JSON.parse, JSON, body);
+                                var rawTxt = (okP && payload && payload.raw !== null) ? tostring(payload.raw) : body;
+                                var ast = ditnginx.nginx_ast.parse(rawTxt);
+                                var compiled = ditnginx.nginx_ast.compileToRuntime(master.baseDir, ast, master.cfg);
+                                var okV, errs, warns = ditnginx.config.validate(master.baseDir, compiled);
+                                sendJson(c, 200, { ok = okV, ast = ast, raw = rawTxt, errors = errs, warns = warns }, ka);
+                            } elseif(path == "/api/nginx-conf/format" && req.method == "POST") {
+                                var okP, payload = call(JSON.parse, JSON, body);
+                                if(!okP || !payload || !payload.ast) {
+                                    sendJson(c, 400, { ok = false, error = "missing ast" }, ka);
+                                } else {
+                                    var rawTxt = ditnginx.nginx_ast.serialize(payload.ast);
+                                    sendJson(c, 200, { ok = true, raw = rawTxt }, ka);
+                                }
+                            } elseif(path == "/api/nginx-conf/apply-ast" && req.method == "POST") {
+                                var okP, payload = call(JSON.parse, JSON, body);
+                                if(!okP || !payload) {
+                                    sendJson(c, 400, { ok = false, errors = { "Invalid JSON" } }, ka);
+                                } else {
+                                    var targetPath, pathErr = resolveSafeConfPath(master.baseDir, payload.path);
+                                    if(!targetPath) {
+                                        sendJson(c, 403, { ok = false, errors = { pathErr } }, ka);
+                                    } else {
+                                        var ast = payload.ast;
+                                        var rawTxt = payload.raw;
+                                        if(ast && !rawTxt) rawTxt = ditnginx.nginx_ast.serialize(ast);
+                                        elseif(rawTxt && !ast) ast = ditnginx.nginx_ast.parse(rawTxt);
+                                        var compiled = ditnginx.nginx_ast.compileToRuntime(master.baseDir, ast, master.cfg);
+                                        var okV, errs, warns = ditnginx.config.validate(master.baseDir, compiled);
+                                        if(!okV) {
+                                            sendJson(c, 400, { ok = false, errors = errs, warns = warns, raw = rawTxt }, ka);
+                                        } else {
+                                            if(io.exists(targetPath)) {
+                                                var oldConf = string.load(targetPath);
+                                                if(oldConf && #oldConf > 0) {
+                                                    string.save(io.joinpath(master.baseDir, "conf", "snapshots", "nginx_" ++ tostring(time.tick()) ++ ".conf"), oldConf);
+                                                }
+                                            }
+                                            var okR, rerrs, rwarns = master.reload(compiled, true);
+                                            if(okR) {
+                                                string.save(targetPath, rawTxt);
+                                                var defConf = io.joinpath(master.baseDir, "conf", "nginx.conf");
+                                                if(normSlash(targetPath) != normSlash(defConf)) {
+                                                    string.save(defConf, rawTxt);
+                                                }
+                                            }
+                                            sendJson(c, okR ? 200 : 400, { ok = okR, errors = rerrs, warns = rwarns, raw = rawTxt, ast = ditnginx.nginx_ast.parse(rawTxt), config = master.cfg }, ka);
+                                        }
+                                    }
+                                }
+                            } elseif(path == "/api/nginx-conf/export") {
+                                var txt = ditnginx.nginx_conf.exportNginxConf(master.cfg);
+                                sendJson(c, 200, { ok = true, conf = txt }, ka);
+                            } elseif(path == "/api/nginx-conf/import" && req.method == "POST") {
+                                var okP, payload = call(JSON.parse, JSON, body);
+                                var confText = (okP && payload && payload.conf) ? payload.conf : body;
+                                var imported = ditnginx.nginx_conf.importNginxConf(master.baseDir, confText, master.cfg);
+                                var okR, errs, warns = master.reload(imported, true);
+                                sendJson(c, okR ? 200 : 400, { ok = okR, errors = errs, warns = warns, config = master.cfg }, ka);
+                            } elseif(path == "/api/snapshots" && req.method == "GET") {
+                                sendJson(c, 200, { ok = true, snapshots = ditnginx.config.listSnapshots(master.baseDir) }, ka);
+                            } elseif(path == "/api/snapshots/rollback" && req.method == "POST") {
+                                var okP, payload = call(JSON.parse, JSON, body);
+                                var snapId = okP && payload ? payload.id : null;
+                                var rcfg, rerr, rawConfSnap = ditnginx.config.rollbackSnapshot(master.baseDir, snapId, master.cfg);
+                                if(!rcfg) {
+                                    sendJson(c, 400, { ok = false, error = rerr }, ka);
+                                } else {
+                                    var okR, errs, warns = master.reload(rcfg, false);
+                                    if(okR && rawConfSnap && #rawConfSnap > 0) {
+                                        string.save(io.joinpath(master.baseDir, "conf", "nginx.conf"), rawConfSnap);
+                                    }
+                                    sendJson(c, okR ? 200 : 400, { ok = okR, errors = errs, warns = warns, config = master.cfg }, ka);
+                                }
+                            } elseif(path == "/api/upstreams/health") {
+                                sendJson(c, 200, { ok = true, upstreams = master.healthChecker.getSnapshot() }, ka);
+                            } elseif(path == "/api/upstreams/node-state" && req.method == "POST") {
+                                var okP, payload = call(JSON.parse, JSON, body);
+                                if(!okP || !payload) {
+                                    sendJson(c, 400, { ok = false }, ka);
+                                } else {
+                                    var res = master.healthChecker.setNodeManualDown(payload.upstream, tonumber(payload.nodeIdx), payload.down ? true : false);
+                                    sendJson(c, 200, { ok = res, upstreams = master.healthChecker.getSnapshot() }, ka);
+                                }
+                            } elseif(path == "/api/certs" && req.method == "GET") {
+                                var list = {};
+                                if(master.cfg.ssl_certs) {
+                                    for(i = 1; #master.cfg.ssl_certs; 1) {
+                                        var cdef = master.cfg.ssl_certs[i];
+                                        var cp = ditnginx.config.resolvePath(master.baseDir, cdef.certFile);
+                                        var info = (#cp > 0) ? ditnginx.ssl.inspectCert(master.baseDir, cp) : { valid = (cdef.pfxFile && #cdef.pfxFile > 0) ? true : false };
+                                        table.push(list, {
+                                            id = cdef.id;
+                                            name = cdef.name;
+                                            domains = cdef.domains;
+                                            certFile = cdef.certFile;
+                                            keyFile = cdef.keyFile;
+                                            pfxFile = cdef.pfxFile;
+                                            alpn = cdef.alpn;
+                                            info = info;
+                                        });
+                                    }
+                                }
+                                sendJson(c, 200, { ok = true, certs = list }, ka);
+                            } elseif(path == "/api/certs/self-signed" && req.method == "POST") {
+                                var okP, payload = call(JSON.parse, JSON, body);
+                                var rawId = (okP && payload && payload.id && #string.trim(tostring(payload.id)) > 0)
+                                    ? string.trim(tostring(payload.id))
+                                    : ("cert_" ++ tostring(time.tick()));
+                                if(#rawId > 64 || !string.match(rawId, "^[A-Za-z0-9_\-]+$")) {
+                                    sendJson(c, 400, { ok = false, error = "Invalid certificate id (only [A-Za-z0-9_-] allowed)" }, ka);
+                                } else {
+                                    var id = rawId;
+                                    var cn = (okP && payload && payload.cn && #payload.cn > 0) ? tostring(payload.cn) : "localhost";
+                                    var san = (okP && payload && payload.san && #payload.san > 0) ? tostring(payload.san) : (cn ++ ",127.0.0.1");
+                                    var days = (okP && payload && tonumber(payload.days)) || 3650;
+                                    var relC = "conf/certs/" ++ id ++ ".crt";
+                                    var relK = "conf/certs/" ++ id ++ ".key";
+                                    var absC = ditnginx.config.resolvePath(master.baseDir, relC);
+                                    var absK = ditnginx.config.resolvePath(master.baseDir, relK);
+                                    var certsDir = io.fullpath(io.joinpath(master.baseDir, "conf", "certs"));
+                                    if(!isPathWithinDir(certsDir, absC) || !isPathWithinDir(certsDir, absK)) {
+                                        sendJson(c, 403, { ok = false, error = "Certificate path outside conf/certs" }, ka);
+                                    } else {
+                                        var gok, gerr = ditnginx.ssl.generateSelfSigned(master.baseDir, cn, san, days, absC, absK);
+                                        if(!gok) {
+                                            sendJson(c, 500, { ok = false, error = gerr }, ka);
+                                        } else {
+                                            var domains = string.split(san, ",");
+                                            for(di = 1; #domains; 1) domains[di] = string.trim(domains[di]);
+                                            var found = false;
+                                            for(ci = 1; #master.cfg.ssl_certs; 1) {
+                                                if(master.cfg.ssl_certs[ci].id == id) {
+                                                    master.cfg.ssl_certs[ci].domains = domains;
+                                                    master.cfg.ssl_certs[ci].certFile = relC;
+                                                    master.cfg.ssl_certs[ci].keyFile = relK;
+                                                    master.cfg.ssl_certs[ci].name = (payload.name || cn);
+                                                    found = true; break;
+                                                }
+                                            }
+                                            if(!found) {
+                                                table.push(master.cfg.ssl_certs, {
+                                                    id = id, name = (payload.name || cn), domains = domains,
+                                                    certFile = relC, keyFile = relK, alpn = "http/1.1"
+                                                });
+                                            }
+                                            master.reload(master.cfg, true);
+                                            sendJson(c, 200, { ok = true, id = id, certFile = relC, keyFile = relK, info = ditnginx.ssl.inspectCert(master.baseDir, absC) }, ka);
+                                        }
+                                    }
+                                }
+                            } elseif(path == "/api/logs" && req.method == "GET") {
+                                var kind = (string.indexOf(req.query || "", "error") != null) ? "error" : "access";
+                                sendJson(c, 200, { ok = true, logs = master.logHub.getLogs(kind, 250) }, ka);
+                            } elseif(path == "/api/logs/clear" && req.method == "POST") {
+                                master.logHub.clear("all");
+                                sendJson(c, 200, { ok = true }, ka);
+                            } elseif(path == "/api/server/start" && req.method == "POST") {
+                                var sok, serr = master.startDataPlane();
+                                sendJson(c, sok ? 200 : 500, { ok = sok, error = serr, status = master.getStatus() }, ka);
+                            } elseif(path == "/api/server/stop" && req.method == "POST") {
+                                master.stopDataPlane();
+                                sendJson(c, 200, { ok = true, status = master.getStatus() }, ka);
+                            } elseif(path == "/api/server/reload" && req.method == "POST") {
+                                var rok, rerrs, rwarns = master.reload(master.cfg, false);
+                                sendJson(c, rok ? 200 : 400, { ok = rok, errors = rerrs, warns = rwarns, status = master.getStatus() }, ka);
+                            } elseif(path == "/api/metrics/reset" && req.method == "POST") {
+                                master.metrics.reset();
+                                sendJson(c, 200, { ok = true }, ka);
+                            } elseif(path == "/api/bench/run" && req.method == "POST") {
+                                var okP, payload = call(JSON.parse, JSON, body);
+                                var targetPort = (okP && payload && tonumber(payload.port)) || 8080;
+                                var conc = (okP && payload && tonumber(payload.concurrency)) || 8;
+                                var rounds = (okP && payload && tonumber(payload.rounds)) || 80;
+                                var bres = runSelfBench(targetPort, conc, rounds);
+                                sendJson(c, 200, { ok = true, bench = bres }, ka);
+                            } else {
+                                sendJson(c, 404, { ok = false, error = "Unknown API endpoint" }, ka);
+                            }
+                        } else {
+                            // Serve static Web UI files within webDir boundary (or embedded bundle VFS)
+                            var rel = (path == "/" || path == "") ? "index.html" : string.slice(path, 2);
+                            rel = string.replace(rel, "\\", "/");
+                            if(string.indexOf(rel, "..") != null || string.indexOf(rel, ":") != null) rel = "index.html";
+                            sendFile(c, webDir, rel, sessionToken, ka);
+                        }
+
+                        if(!ka) { c.close(); return; }
+                    }
+                }
+                c.close();
+            });
+        }
+    });
+
+    return {
+        port = srv.port();
+        token = sessionToken;
+        stop = function() {
+            alive = false;
+            srv.close();
+        };
+    };
+};

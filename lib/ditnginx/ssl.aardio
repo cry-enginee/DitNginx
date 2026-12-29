@@ -1,0 +1,959 @@
+// DitNginx Cross-Platform SSL / X.509 Certificate Generator, ASN.1 Inspector & System Telemetry
+// 100% Pure DIT Cross-Platform (Windows / Linux / macOS) — Zero Custom Native DLL/.so/.dylib!
+import base64;
+import JSON;
+
+namespace ditnginx.ssl;
+var io, string, table, math, time, base64, JSON, crypto, raw, win32, posix, call, type, tostring, tonumber, _OS =
+    ..io, ..string, ..table, ..math, ..time, ..base64, ..JSON, ..crypto, ..raw, ..win32, ..posix, ..call, ..type, ..tostring, ..tonumber, .._OS;
+
+// ============================================================================
+// 1. Cross-Platform CPU & Memory Telemetry (Windows / Linux / macOS)
+// ============================================================================
+var _cachedCpus = null;
+var _winKernel32 = null;
+var _winPsapi = null;
+var _fnWinCpuCount = null;
+var _fnWinCurProc = null;
+var _fnWinMemInfo = null;
+var _winFfiChecked = false;
+
+var initWinSystemFfi = function() {
+    if(_winFfiChecked) return;
+    _winFfiChecked = true;
+    if(_OS != "windows" || !win32 || !win32.available || !win32.available() || !raw) return;
+    var okK, k32 = call(raw.loadDll, raw, "kernel32.dll");
+    if(okK && k32) {
+        _winKernel32 = k32;
+        var ok1, f1 = call(k32.api, k32, "GetActiveProcessorCount", "INT(WORD)");
+        if(ok1) _fnWinCpuCount = f1;
+        var ok2, f2 = call(k32.api, k32, "GetCurrentProcess", "pointer()");
+        if(ok2) _fnWinCurProc = f2;
+        var ok3, f3 = call(k32.api, k32, "K32GetProcessMemoryInfo", "bool(pointer, struct&, INT)");
+        if(ok3) _fnWinMemInfo = f3;
+    }
+    if(!_fnWinMemInfo) {
+        var okP, ps = call(raw.loadDll, raw, "psapi.dll");
+        if(okP && ps) {
+            _winPsapi = ps;
+            var ok4, f4 = call(ps.api, ps, "GetProcessMemoryInfo", "bool(pointer, struct&, INT)");
+            if(ok4) _fnWinMemInfo = f4;
+        }
+    }
+};
+
+init = function() {
+    return true;
+};
+
+getCpuCount = function() {
+    if(_cachedCpus && _cachedCpus > 0) return _cachedCpus;
+    var n = 0;
+
+    if(_OS == "windows") {
+        initWinSystemFfi();
+        if(_fnWinCpuCount) {
+            var ok, cnt = call(_fnWinCpuCount, 0xFFFF);
+            if(ok && cnt && cnt > 0) n = tonumber(cnt) || 0;
+        }
+        if(n <= 0) {
+            n = tonumber(string.getenv("NUMBER_OF_PROCESSORS")) || 0;
+        }
+    } elseif(_OS == "linux") {
+        if(io.exists("/proc/cpuinfo")) {
+            var txt = string.load("/proc/cpuinfo") || "";
+            var cnt = 0;
+            for(line in string.lines(txt)) {
+                if(string.startWith(string.trim(line), "processor")) cnt += 1;
+            }
+            if(cnt > 0) n = cnt;
+        }
+        if(n <= 0 && io.popen) {
+            var ok, p = call(io.popen, "nproc 2>/dev/null");
+            if(ok && p) {
+                var out = p.read(-1);
+                p.close();
+                n = tonumber(string.trim(out || "")) || 0;
+            }
+        }
+    } else {
+        // macOS / BSD / POSIX
+        if(io.popen) {
+            var ok, p = call(io.popen, "sysctl -n hw.logicalcpu 2>/dev/null");
+            if(ok && p) {
+                var out = p.read(-1);
+                p.close();
+                n = tonumber(string.trim(out || "")) || 0;
+            }
+        }
+    }
+
+    if(!n || n < 1) n = 4;
+    _cachedCpus = n;
+    return n;
+};
+
+var _lastMacMem = { workingSetMB = 0, privateMB = 0, at = 0 };
+
+getMemInfo = function() {
+    if(_OS == "linux") {
+        if(io.exists("/proc/self/statm")) {
+            var f = io.open("/proc/self/statm", "rb");
+            if(f) {
+                var line = f.read(128) || "";
+                f.close();
+                var parts = string.split(string.trim(line), " ");
+                var residentPages = tonumber(parts[2]) || 0;
+                var sharedPages = tonumber(parts[3]) || 0;
+                var pageBytes = 4096.0;
+                var wsBytes = residentPages * pageBytes;
+                var privBytes = math.max(0, residentPages - sharedPages) * pageBytes;
+                return {
+                    workingSetMB = math.floor((wsBytes / (1024 * 1024)) * 10) / 10;
+                    privateMB = math.floor((privBytes / (1024 * 1024)) * 10) / 10;
+                };
+            }
+        }
+        return { workingSetMB = 0, privateMB = 0 };
+    }
+
+    if(_OS == "windows") {
+        initWinSystemFfi();
+        if(_fnWinMemInfo && _fnWinCurProc && raw) {
+            // PROCESS_MEMORY_COUNTERS_EX (80 bytes on x64, 44 bytes on x86)
+            var ptrSz = raw.sizeof({ pointer p });
+            if(ptrSz == 8) {
+                var st = {
+                    INT cb = 80;
+                    INT pageFaultCount = 0;
+                    LONG64 peakWorkingSetSize = 0;
+                    LONG64 workingSetSize = 0;
+                    LONG64 quotaPeakPagedPoolUsage = 0;
+                    LONG64 quotaPagedPoolUsage = 0;
+                    LONG64 quotaPeakNonPagedPoolUsage = 0;
+                    LONG64 quotaNonPagedPoolUsage = 0;
+                    LONG64 pagefileUsage = 0;
+                    LONG64 peakPagefileUsage = 0;
+                    LONG64 privateUsage = 0;
+                };
+                var ok, okMem, out = call(_fnWinMemInfo, _fnWinCurProc(), st, 80);
+                if(ok && okMem && out) {
+                    return {
+                        workingSetMB = math.floor((tonumber(out.workingSetSize) / (1024 * 1024)) * 10) / 10;
+                        privateMB = math.floor((tonumber(out.privateUsage) / (1024 * 1024)) * 10) / 10;
+                    };
+                }
+            } else {
+                var st32 = {
+                    INT cb = 44;
+                    INT pageFaultCount = 0;
+                    INT peakWorkingSetSize = 0;
+                    INT workingSetSize = 0;
+                    INT quotaPeakPagedPoolUsage = 0;
+                    INT quotaPagedPoolUsage = 0;
+                    INT quotaPeakNonPagedPoolUsage = 0;
+                    INT quotaNonPagedPoolUsage = 0;
+                    INT pagefileUsage = 0;
+                    INT peakPagefileUsage = 0;
+                    INT privateUsage = 0;
+                };
+                var ok32, okMem32, out32 = call(_fnWinMemInfo, _fnWinCurProc(), st32, 44);
+                if(ok32 && okMem32 && out32) {
+                    return {
+                        workingSetMB = math.floor((tonumber(out32.workingSetSize) / (1024 * 1024)) * 10) / 10;
+                        privateMB = math.floor((tonumber(out32.privateUsage) / (1024 * 1024)) * 10) / 10;
+                    };
+                }
+            }
+        }
+        return { workingSetMB = 0, privateMB = 0 };
+    }
+
+    // macOS / POSIX fallback via `ps -o rss=` cached every 3s
+    var now = time.tick();
+    if((now - _lastMacMem.at) < 3000) {
+        return { workingSetMB = _lastMacMem.workingSetMB, privateMB = _lastMacMem.privateMB };
+    }
+    _lastMacMem.at = now;
+    if(posix && posix.available && posix.available() && io.popen) {
+        var pid = posix.getpid();
+        var ok, p = call(io.popen, "ps -o rss= -p " ++ tostring(pid) ++ " 2>/dev/null");
+        if(ok && p) {
+            var rssKb = tonumber(string.trim(p.read(-1) || "")) || 0;
+            p.close();
+            var mb = math.floor((rssKb / 1024.0) * 10) / 10;
+            _lastMacMem.workingSetMB = mb;
+            _lastMacMem.privateMB = mb;
+        }
+    }
+    return { workingSetMB = _lastMacMem.workingSetMB, privateMB = _lastMacMem.privateMB };
+};
+
+// ============================================================================
+// 2. Pure-DIT BigInt + Miller-Rabin RSA-2048 Keypair & ASN.1 DER X.509 v3 Engine
+// ============================================================================
+var SMALL_PRIMES = {
+    3,5,7,11,13,17,19,23,29,31,37,41,43,47,53,59,61,67,71,73,79,83,89,97,
+    101,103,107,109,113,127,131,137,139,149,151,157,163,167,173,179,181,191,193,197,199,
+    211,223,227,229,233,239,241,251,257,263,269,271,277,281,283,293,307,311,313,317,331,
+    337,347,349,353,359,367,373,379,383,389,397,401,409,419,421,431,433,439,443,449,457,
+    461,463,467,479,487,491,499,503,509,521,523,541,547,557,563,569,571,577,587,593,599,
+    601,607,613,617,619,631,641,643,647,653,659,661,673,677,683,691,701,709,719,727,733,
+    739,743,751,757,761,769,773,787,797,809,811,821,823,827,829,839,853,857,859,863,877,
+    881,883,887,907,911,919,929,937,941,947,953,967,971,977,983,991,997
+};
+
+// BigInt limbs: little-endian array of 16-bit unsigned ints (base 65536)
+var biTrim = function(a) {
+    while(#a > 1 && a[#a] == 0) table.pop(a);
+    return a;
+};
+
+var biFromBe = function(be) {
+    var out = {};
+    var i = #be;
+    while(i >= 2) {
+        var lo = be[i];
+        var hi = be[i - 1];
+        table.push(out, hi * 256 + lo);
+        i -= 2;
+    }
+    if(i == 1) table.push(out, be[1]);
+    if(#out == 0) table.push(out, 0);
+    return biTrim(out);
+};
+
+var biToBe = function(a, fixedLen) {
+    var bytes = {};
+    for(i = #a; 1; -1) {
+        var w = a[i];
+        var hi = math.floor(w / 256);
+        var lo = w % 256;
+        if(i == #a && hi == 0 && !fixedLen) {
+            table.push(bytes, string.pack(lo));
+        } else {
+            table.push(bytes, string.pack(hi), string.pack(lo));
+        }
+    }
+    var rawStr = string.join(bytes, "");
+    while(#rawStr > 1 && rawStr[1] == 0) rawStr = string.slice(rawStr, 2);
+    if(fixedLen) {
+        if(#rawStr < fixedLen) rawStr = string.repeat(fixedLen - #rawStr, '\x00') ++ rawStr;
+        elseif(#rawStr > fixedLen) rawStr = string.slice(rawStr, #rawStr - fixedLen + 1);
+    }
+    return rawStr;
+};
+
+var biCmp = function(a, b) {
+    if(#a != #b) return (#a > #b) ? 1 : -1;
+    for(i = #a; 1; -1) {
+        if(a[i] != b[i]) return (a[i] > b[i]) ? 1 : -1;
+    }
+    return 0;
+};
+
+var biSubSmall = function(a, s) {
+    var r = table.clone(a);
+    var borrow = s;
+    var i = 1;
+    while(borrow > 0 && i <= #r) {
+        var v = r[i] - borrow;
+        if(v < 0) {
+            r[i] = v + 65536;
+            borrow = 1;
+        } else {
+            r[i] = v;
+            borrow = 0;
+        }
+        i += 1;
+    }
+    return biTrim(r);
+};
+
+var biAddSmall = function(a, s) {
+    var r = table.clone(a);
+    var carry = s;
+    var i = 1;
+    while(carry > 0) {
+        if(i > #r) r[i] = 0;
+        var v = r[i] + carry;
+        r[i] = v % 65536;
+        carry = math.floor(v / 65536);
+        i += 1;
+    }
+    return r;
+};
+
+var biMul = function(a, b) {
+    var na = #a;
+    var nb = #b;
+    var out = {};
+    for(i = 1; na + nb; 1) out[i] = 0;
+    for(i = 1; na; 1) {
+        var ai = a[i];
+        var carry = 0;
+        for(j = 1; nb; 1) {
+            var idx = i + j - 1;
+            var cur = out[idx] + ai * b[j] + carry;
+            out[idx] = cur % 65536;
+            carry = math.floor(cur / 65536);
+        }
+        out[i + nb] = out[i + nb] + carry;
+    }
+    return biTrim(out);
+};
+
+var biMulSmall = function(a, m) {
+    var out = {};
+    var carry = 0;
+    for(i = 1; #a; 1) {
+        var cur = a[i] * m + carry;
+        out[i] = cur % 65536;
+        carry = math.floor(cur / 65536);
+    }
+    while(carry > 0) {
+        table.push(out, carry % 65536);
+        carry = math.floor(carry / 65536);
+    }
+    return biTrim(out);
+};
+
+var biDivModSmall = function(a, d) {
+    var q = {};
+    for(i = 1; #a; 1) q[i] = 0;
+    var rem = 0;
+    for(i = #a; 1; -1) {
+        var cur = rem * 65536 + a[i];
+        q[i] = math.floor(cur / d);
+        rem = cur % d;
+    }
+    return biTrim(q), rem;
+};
+
+var biModSmall = function(a, d) {
+    var rem = 0;
+    for(i = #a; 1; -1) {
+        rem = (rem * 65536 + a[i]) % d;
+    }
+    return rem;
+};
+
+var biShiftRight1 = function(a) {
+    var out = {};
+    var carry = 0;
+    for(i = #a; 1; -1) {
+        var cur = a[i] + carry * 65536;
+        out[i] = math.floor(cur / 2);
+        carry = cur % 2;
+    }
+    return biTrim(out);
+};
+
+// Modular inverse of 65537 mod m (where gcd(65537, m) == 1):
+// Since 65537 is prime, r = m mod 65537 != 0 => k = (-r^-1) mod 65537 => d = (k * m + 1) / 65537!
+var inv65537 = function(mLimbs) {
+    var E = 65537;
+    var r = biModSmall(mLimbs, E);
+    if(r == 0) return null;
+    // r^(65535) mod 65537 via 16-step binary exponentiation
+    var base = r;
+    var exp = 65535;
+    var rInv = 1;
+    while(exp > 0) {
+        if((exp % 2) == 1) rInv = (rInv * base) % E;
+        base = (base * base) % E;
+        exp = math.floor(exp / 2);
+    }
+    var k = (E - rInv) % E;
+    var num = biAddSmall(biMulSmall(mLimbs, k), 1);
+    var d, rem = biDivModSmall(num, E);
+    if(rem != 0) return null;
+    return d;
+};
+
+var stripLeadingZeros = function(be) {
+    var i = 1;
+    while(i < #be && be[i] == 0) i += 1;
+    return (i > 1) ? string.slice(be, i) : be;
+};
+
+var MR_BASES = { '\x02', '\x03', '\x05', '\x07', '\x0B' };
+
+var isProbablePrime1024 = function(candLimbs, candBe) {
+    // 1. Small prime sieve + gcd(p-1, 65537) check
+    if(biModSmall(candLimbs, 65537) == 1) return false;
+    for(i = 1; #SMALL_PRIMES; 1) {
+        if(biModSmall(candLimbs, SMALL_PRIMES[i]) == 0) return false;
+    }
+
+    // 2. Miller-Rabin with 5 bases using C crypto.modPow
+    var pm1 = biSubSmall(candLimbs, 1);
+    var pm1Be = stripLeadingZeros(biToBe(pm1));
+    var u = pm1;
+    var s = 0;
+    while((u[1] % 2) == 0) {
+        u = biShiftRight1(u);
+        s += 1;
+    }
+    var uBe = stripLeadingZeros(biToBe(u));
+    for(bi = 1; #MR_BASES; 1) {
+        var x = stripLeadingZeros(crypto.modPow(MR_BASES[bi], uBe, candBe));
+        if(x != '\x01' && x != pm1Be) {
+            var passed = false;
+            for(r = 1; s - 1; 1) {
+                x = stripLeadingZeros(crypto.modPow(x, '\x02', candBe));
+                if(x == pm1Be) { passed = true; break; }
+                if(x == '\x01') return false;
+            }
+            if(!passed) return false;
+        }
+    }
+    return true;
+};
+
+var generatePrime1024 = function() {
+    while(true) {
+        var rnd = crypto.randomBytes(128);
+        // Set top 2 bits (0xC0) so p*q >= 2^2047, and bottom bit (0x01) so odd
+        var b1 = (rnd[1] | 0xC0);
+        var bLast = (rnd[128] | 0x01);
+        var candBe = string.pack(b1) ++ string.slice(rnd, 2, 127) ++ string.pack(bLast);
+        var limbs = biFromBe(candBe);
+        // Step by +2 up to 64 times per random draw to amortize CSPRNG calls
+        for(step = 1; 64; 1) {
+            if(limbs[#limbs] < 0xFF00) {
+                var be = biToBe(limbs, 128);
+                if(isProbablePrime1024(limbs, be)) return limbs, be;
+                limbs = biAddSmall(limbs, 2);
+            } else {
+                break;
+            }
+        }
+    }
+};
+
+// ============================================================================
+// 3. ASN.1 DER Encoder & Decoder (RFC 5280 / PKCS#8 / PKCS#1)
+// ============================================================================
+var derLen = function(n) {
+    if(n < 128) return string.pack(n);
+    var bytes = {};
+    var v = n;
+    while(v > 0) {
+        table.push(bytes, string.pack(v % 256));
+        v = math.floor(v / 256);
+    }
+    table.reverse(bytes);
+    return string.pack(0x80 + #bytes) ++ string.join(bytes, "");
+};
+
+var derTlv = function(tagByte, content) {
+    var c = content || "";
+    return string.pack(tagByte) ++ derLen(#c) ++ c;
+};
+
+var derSeq = function(...) {
+    var items = { ... };
+    return derTlv(0x30, string.join(items, ""));
+};
+
+var derSet = function(...) {
+    var items = { ... };
+    return derTlv(0x31, string.join(items, ""));
+};
+
+var derNull = function() {
+    return '\x05\x00';
+};
+
+var derBool = function(b) {
+    return b ? '\x01\x01\xFF' : '\x01\x01\x00';
+};
+
+var derOctet = function(bytes) {
+    return derTlv(0x04, bytes);
+};
+
+var derBitString = function(bytes, unusedBits) {
+    return derTlv(0x03, string.pack(unusedBits || 0) ++ (bytes || ""));
+};
+
+var derUtf8 = function(str) {
+    return derTlv(0x0C, tostring(str || ""));
+};
+
+var derPrintable = function(str) {
+    return derTlv(0x13, tostring(str || ""));
+};
+
+var derIntBytes = function(beBytes) {
+    var b = stripLeadingZeros(beBytes || '\x00');
+    if(#b == 0) b = '\x00';
+    if(b[1] >= 0x80) b = '\x00' ++ b;
+    return derTlv(0x02, b);
+};
+
+var derIntSmall = function(n) {
+    if(n == 0) return '\x02\x01\x00';
+    var bytes = {};
+    var v = n;
+    while(v > 0) {
+        table.push(bytes, string.pack(v % 256));
+        v = math.floor(v / 256);
+    }
+    table.reverse(bytes);
+    var b = string.join(bytes, "");
+    if(b[1] >= 0x80) b = '\x00' ++ b;
+    return derTlv(0x02, b);
+};
+
+var derOid = function(oidStr) {
+    var parts = string.split(oidStr, ".");
+    var n1 = tonumber(parts[1]) || 0;
+    var n2 = tonumber(parts[2]) || 0;
+    var out = { string.pack(n1 * 40 + n2) };
+    for(i = 3; #parts; 1) {
+        var val = tonumber(parts[i]) || 0;
+        if(val == 0) {
+            table.push(out, '\x00');
+        } else {
+            var sub = {};
+            var cur = val;
+            var first = true;
+            while(cur > 0) {
+                var b = cur % 128;
+                if(!first) b = b + 128;
+                table.push(sub, string.pack(b));
+                cur = math.floor(cur / 128);
+                first = false;
+            }
+            table.reverse(sub);
+            table.push(out, string.join(sub, ""));
+        }
+    }
+    return derTlv(0x06, string.join(out, ""));
+};
+
+// Unix timestamp (seconds) -> UTC { year, month, day, hour, min, sec } (Howard Hinnant civil-from-days algorithm)
+var unixToUtc = function(ts) {
+    var s = math.floor(tonumber(ts) || 0);
+    var days = math.floor(s / 86400);
+    var rem = s - days * 86400;
+    if(rem < 0) { days -= 1; rem += 86400; }
+    var hr = math.floor(rem / 3600);
+    rem = rem - hr * 3600;
+    var mn = math.floor(rem / 60);
+    var sc = rem - mn * 60;
+
+    var z = days + 719468;
+    var era = math.floor((z >= 0 ? z : (z - 146096)) / 146097);
+    var doe = z - era * 146097;
+    var yoe = math.floor((doe - math.floor(doe / 1460) + math.floor(doe / 36524) - math.floor(doe / 146096)) / 365);
+    var y = yoe + era * 400;
+    var doy = doe - (365 * yoe + math.floor(yoe / 4) - math.floor(yoe / 100));
+    var mp = math.floor((5 * doy + 2) / 153);
+    var d = doy - math.floor((153 * mp + 2) / 5) + 1;
+    var m = mp + (mp < 10 ? 3 : -9);
+    if(m <= 2) y += 1;
+    return { year = y, month = m, day = d, hour = hr, min = mn, sec = sc };
+};
+
+var derX509Time = function(unixSec) {
+    var dt = unixToUtc(unixSec);
+    if(dt.year >= 1950 && dt.year <= 2049) {
+        var yy = dt.year % 100;
+        var s = string.format("%02d%02d%02d%02d%02d%02dZ", yy, dt.month, dt.day, dt.hour, dt.min, dt.sec);
+        return derTlv(0x17/*UTCTime*/, s);
+    }
+    var gs = string.format("%04d%02d%02d%02d%02d%02dZ", dt.year, dt.month, dt.day, dt.hour, dt.min, dt.sec);
+    return derTlv(0x18/*GeneralizedTime*/, gs);
+};
+
+var derRdnAttr = function(oidStr, valStr, asPrintable) {
+    var clean = string.replace(tostring(valStr || ""), "[\r\n\0]", "");
+    var valDer = asPrintable ? derPrintable(clean) : derUtf8(clean);
+    return derSet(derSeq(derOid(oidStr), valDer));
+};
+
+var derX509Name = function(cn) {
+    return derSeq(
+        derRdnAttr("2.5.4.6", "CN", true),       // C=CN
+        derRdnAttr("2.5.4.10", "DitNginx", false), // O=DitNginx
+        derRdnAttr("2.5.4.3", cn || "localhost", false) // CN=<cn>
+    );
+};
+
+var parseIpv4Bytes = function(s) {
+    if(!s || type(s) != "string") return null;
+    var parts = string.split(string.trim(s), ".");
+    if(#parts != 4) return null;
+    var octs = {};
+    for(i = 1; 4; 1) {
+        var p = parts[i];
+        if(#p == 0 || #p > 3 || (#p > 1 && p[1] == 0x30)) return null;
+        for(ci = 1; #p; 1) {
+            var b = p[ci];
+            if(b < 0x30 || b > 0x39) return null;
+        }
+        var n = tonumber(p);
+        if(n === null || n < 0 || n > 255) return null;
+        octs[i] = n;
+    }
+    return string.pack(octs[1], octs[2], octs[3], octs[4]);
+};
+
+var buildSanExtensionValue = function(sanCsv, fallbackCn) {
+    var src = (sanCsv && #string.trim(sanCsv) > 0) ? sanCsv : (fallbackCn || "localhost");
+    var parts = string.split(src, ",");
+    var entries = {};
+    var seen = {};
+    for(i = 1; #parts; 1) {
+        var tok = string.trim(parts[i]);
+        tok = string.replace(tok, "[\r\n\0]", "");
+        if(#tok > 0 && !seen[string.lower(tok)]) {
+            seen[string.lower(tok)] = true;
+            var ip4 = parseIpv4Bytes(tok);
+            if(ip4) {
+                table.push(entries, derTlv(0x87/*iPAddress [7]*/, ip4));
+            } elseif(tok == "::1" || tok == "[::1]") {
+                table.push(entries, derTlv(0x87/*iPAddress [7]*/, string.repeat(15, '\x00') ++ '\x01'));
+            } else {
+                table.push(entries, derTlv(0x82/*dNSName [2]*/, tok));
+            }
+        }
+    }
+    if(#entries == 0) {
+        table.push(entries, derTlv(0x82, "localhost"));
+    }
+    return derSeq(table.unpack(entries));
+};
+
+var derExtension = function(oidStr, isCritical, extnValueDer) {
+    if(isCritical) {
+        return derSeq(derOid(oidStr), derBool(true), derOctet(extnValueDer));
+    }
+    return derSeq(derOid(oidStr), derOctet(extnValueDer));
+};
+
+var formatPem = function(label, derBytes) {
+    var rawB64 = string.replace(base64.encode(derBytes), "[\r\n\t ]", "");
+    var lines = { "-----BEGIN " ++ label ++ "-----" };
+    var idx = 1;
+    while(idx <= #rawB64) {
+        table.push(lines, string.slice(rawB64, idx, math.min(#rawB64, idx + 63)));
+        idx += 64;
+    }
+    table.push(lines, "-----END " ++ label ++ "-----", "");
+    return string.join(lines, '\n');
+};
+
+// PKCS#1 v1.5 SHA-256 DigestInfo header (19 bytes)
+var SHA256_DIGEST_INFO_PREFIX = '\x30\x31\x30\x0D\x06\x09\x60\x86\x48\x01\x65\x03\x04\x02\x01\x05\x00\x04\x20';
+
+generateSelfSigned = function(baseDir, cn, sanCsv, days, certPath, keyPath) {
+    if(!certPath || !keyPath) return false, "missing certificate or key output path";
+    if(!cn || #string.trim(cn) == 0) cn = "localhost";
+    if(!sanCsv || #string.trim(sanCsv) == 0) sanCsv = cn ++ ",127.0.0.1";
+    var validDays = math.max(1, tonumber(days) || 3650);
+
+    // 1. Generate two distinct 1024-bit primes p and q (p > q)
+    var pLimbs, pBe = generatePrime1024();
+    var qLimbs, qBe = generatePrime1024();
+    while(biCmp(pLimbs, qLimbs) == 0) {
+        qLimbs, qBe = generatePrime1024();
+    }
+    if(biCmp(pLimbs, qLimbs) < 0) {
+        var tl, tb = pLimbs, pBe;
+        pLimbs, pBe = qLimbs, qBe;
+        qLimbs, qBe = tl, tb;
+    }
+
+    // 2. Compute RSA-2048 modulus n = p * q and private CRT parameters
+    var nLimbs = biMul(pLimbs, qLimbs);
+    var nBe = biToBe(nLimbs, 256);
+    var eBe = '\x01\x00\x01'; // 65537
+
+    var pm1 = biSubSmall(pLimbs, 1);
+    var qm1 = biSubSmall(qLimbs, 1);
+    var phi = biMul(pm1, qm1);
+
+    var dLimbs = inv65537(phi);
+    var dpLimbs = inv65537(pm1);
+    var dqLimbs = inv65537(qm1);
+    if(!dLimbs || !dpLimbs || !dqLimbs) return false, "RSA exponent inversion failed";
+
+    var dBe = biToBe(dLimbs);
+    var dpBe = biToBe(dpLimbs);
+    var dqBe = biToBe(dqLimbs);
+    // qInv = q^(p-2) mod p (Fermat's Little Theorem, since p is prime)
+    var pm2Be = stripLeadingZeros(biToBe(biSubSmall(pLimbs, 2)));
+    var qInvBe = stripLeadingZeros(crypto.modPow(qBe, pm2Be, pBe));
+
+    // Self-verify RSA keypair consistency
+    var testCt = crypto.modPow('\x42', eBe, nBe);
+    var testPt = stripLeadingZeros(crypto.modPow(testCt, dBe, nBe));
+    if(testPt != '\x42') return false, "RSA keypair self-test failed";
+
+    // 3. Encode PKCS#1 RSAPrivateKey -> PKCS#8 PrivateKeyInfo PEM
+    var rsaPrivDer = derSeq(
+        derIntSmall(0),
+        derIntBytes(nBe),
+        derIntBytes(eBe),
+        derIntBytes(dBe),
+        derIntBytes(pBe),
+        derIntBytes(qBe),
+        derIntBytes(dpBe),
+        derIntBytes(dqBe),
+        derIntBytes(qInvBe)
+    );
+    var rsaAlgId = derSeq(derOid("1.2.840.113549.1.1.1"), derNull());
+    var pkcs8Der = derSeq(derIntSmall(0), rsaAlgId, derOctet(rsaPrivDer));
+    var keyPem = formatPem("PRIVATE KEY", pkcs8Der);
+
+    // 4. Build X.509 v3 TBSCertificate with RFC 5280 Extensions & SANs
+    var serialRnd = crypto.randomBytes(16);
+    var serialBe = string.pack((serialRnd[1] & 0x7F) | 0x01) ++ string.slice(serialRnd, 2);
+
+    var nowUnix = tonumber(time()) || 1767225600;
+    var notBeforeUnix = nowUnix - 300; // 5 min clock-skew tolerance
+    var notAfterUnix = nowUnix + validDays * 86400;
+
+    var sigAlgId = derSeq(derOid("1.2.840.113549.1.1.11"/*sha256WithRSAEncryption*/), derNull());
+    var nameDer = derX509Name(cn);
+    var validityDer = derSeq(derX509Time(notBeforeUnix), derX509Time(notAfterUnix));
+
+    var rsaPubDer = derSeq(derIntBytes(nBe), derIntBytes(eBe));
+    var spkiDer = derSeq(rsaAlgId, derBitString(rsaPubDer, 0));
+
+    var extBasicConstraints = derExtension("2.5.29.19", false, derSeq()); // cA=FALSE
+    var extKeyUsage = derExtension("2.5.29.15", true, derBitString('\xA0', 5)); // digitalSignature | keyEncipherment
+    var extEku = derExtension("2.5.29.37", false, derSeq(
+        derOid("1.3.6.1.5.5.7.3.1"/*serverAuth*/),
+        derOid("1.3.6.1.5.5.7.3.2"/*clientAuth*/)
+    ));
+    var extSan = derExtension("2.5.29.17", false, buildSanExtensionValue(sanCsv, cn));
+    var extsExplicit = derTlv(0xA3/*[3] EXPLICIT*/, derSeq(extBasicConstraints, extKeyUsage, extEku, extSan));
+
+    var tbsDer = derSeq(
+        derTlv(0xA0/*[0] EXPLICIT*/, derIntSmall(2)), // v3
+        derIntBytes(serialBe),
+        sigAlgId,
+        nameDer,
+        validityDer,
+        nameDer,
+        spkiDer,
+        extsExplicit
+    );
+
+    // 5. Sign TBSCertificate using PKCS#1 v1.5 SHA256withRSA
+    var tbsHash = crypto.sha256(tbsDer);
+    var digestInfo = SHA256_DIGEST_INFO_PREFIX ++ tbsHash;
+    var padLen = 256 - 3 - #digestInfo;
+    var em = '\x00\x01' ++ string.repeat(padLen, '\xFF') ++ '\x00' ++ digestInfo;
+    var sigRaw = crypto.modPow(em, dBe, nBe);
+    if(#sigRaw < 256) sigRaw = string.repeat(256 - #sigRaw, '\x00') ++ sigRaw;
+    elseif(#sigRaw > 256) sigRaw = string.slice(sigRaw, #sigRaw - 255);
+
+    // Verify signature before writing
+    var verEm = crypto.modPow(sigRaw, eBe, nBe);
+    if(#verEm < 256) verEm = string.repeat(256 - #verEm, '\x00') ++ verEm;
+    if(verEm != em) return false, "X.509 signature self-verification failed";
+
+    var certDer = derSeq(tbsDer, sigAlgId, derBitString(sigRaw, 0));
+    var certPem = formatPem("CERTIFICATE", certDer);
+
+    var parentCert = io.splitpath(certPath).dir;
+    var parentKey = io.splitpath(keyPath).dir;
+    if(parentCert && #parentCert > 0) io.createDir(parentCert);
+    if(parentKey && #parentKey > 0) io.createDir(parentKey);
+
+    string.save(certPath, certPem);
+    string.save(keyPath, keyPem);
+    if(!io.exists(certPath) || !io.exists(keyPath)) {
+        return false, "failed to write certificate or key file";
+    }
+    return true;
+};
+
+// ============================================================================
+// 4. Pure-DIT Cross-Platform ASN.1 DER X.509 PEM Certificate Inspector
+// ============================================================================
+var OID_NAMES = {
+    ["2.5.4.3"]  = "CN";
+    ["2.5.4.6"]  = "C";
+    ["2.5.4.7"]  = "L";
+    ["2.5.4.8"]  = "ST";
+    ["2.5.4.10"] = "O";
+    ["2.5.4.11"] = "OU";
+};
+
+var asnReadTlv = function(buf, pos, limit) {
+    var endLim = limit || #buf;
+    if(!pos || pos > endLim) return null;
+    var tag = buf[pos];
+    pos += 1;
+    if(pos > endLim) return null;
+    var bLen = buf[pos];
+    pos += 1;
+    var len = 0;
+    if(bLen < 128) {
+        len = bLen;
+    } else {
+        var nBytes = bLen - 128;
+        if(nBytes <= 0 || nBytes > 4 || (pos + nBytes - 1) > endLim) return null;
+        for(i = 1; nBytes; 1) {
+            len = len * 256 + buf[pos];
+            pos += 1;
+        }
+    }
+    var valEnd = pos + len - 1;
+    if(valEnd > endLim) return null;
+    return {
+        tag = tag;
+        valStart = pos;
+        valEnd = valEnd;
+        len = len;
+        nextPos = valEnd + 1;
+    };
+};
+
+var asnDecodeOid = function(buf, startPos, endPos) {
+    if(startPos > endPos) return "";
+    var first = buf[startPos];
+    var o1 = math.min(2, math.floor(first / 40));
+    var o2 = first - o1 * 40;
+    var parts = { tostring(o1), tostring(o2) };
+    var acc = 0;
+    for(i = startPos + 1; endPos; 1) {
+        var b = buf[i];
+        acc = acc * 128 + (b % 128);
+        if(b < 128) {
+            table.push(parts, tostring(acc));
+            acc = 0;
+        }
+    }
+    return string.join(parts, ".");
+};
+
+var asnDecodeName = function(buf, seqTlv) {
+    var rdns = {};
+    var p = seqTlv.valStart;
+    while(p <= seqTlv.valEnd) {
+        var setTlv = asnReadTlv(buf, p, seqTlv.valEnd);
+        if(!setTlv) break;
+        p = setTlv.nextPos;
+        var sp = setTlv.valStart;
+        while(sp <= setTlv.valEnd) {
+            var attrSeq = asnReadTlv(buf, sp, setTlv.valEnd);
+            if(!attrSeq) break;
+            sp = attrSeq.nextPos;
+            var oidTlv = asnReadTlv(buf, attrSeq.valStart, attrSeq.valEnd);
+            if(oidTlv && oidTlv.tag == 0x06) {
+                var valTlv = asnReadTlv(buf, oidTlv.nextPos, attrSeq.valEnd);
+                if(valTlv) {
+                    var oidStr = asnDecodeOid(buf, oidTlv.valStart, oidTlv.valEnd);
+                    var key = OID_NAMES[oidStr] || oidStr;
+                    var valStr = (valTlv.len > 0) ? string.slice(buf, valTlv.valStart, valTlv.valEnd) : "";
+                    table.push(rdns, key ++ "=" ++ valStr);
+                }
+            }
+        }
+    }
+    return string.join(rdns, ", ");
+};
+
+var asnDecodeTime = function(buf, tlv) {
+    if(!tlv || tlv.len <= 0) return "";
+    var s = string.slice(buf, tlv.valStart, tlv.valEnd);
+    if(tlv.tag == 0x17 && #s >= 12) {
+        // UTCTime: YYMMDDHHMMSSZ
+        var yy = tonumber(string.slice(s, 1, 2)) || 0;
+        var yyyy = (yy >= 50) ? (1900 + yy) : (2000 + yy);
+        return string.format("%04d-%s-%sT%s:%s:%sZ",
+            yyyy, string.slice(s, 3, 4), string.slice(s, 5, 6),
+            string.slice(s, 7, 8), string.slice(s, 9, 10), string.slice(s, 11, 12));
+    } elseif(tlv.tag == 0x18 && #s >= 14) {
+        // GeneralizedTime: YYYYMMDDHHMMSSZ
+        return string.format("%s-%s-%sT%s:%s:%sZ",
+            string.slice(s, 1, 4), string.slice(s, 5, 6), string.slice(s, 7, 8),
+            string.slice(s, 9, 10), string.slice(s, 11, 12), string.slice(s, 13, 14));
+    }
+    return s;
+};
+
+var extractPemDer = function(pemText) {
+    if(!pemText) return null;
+    var b1 = string.indexOf(pemText, "-----BEGIN CERTIFICATE-----");
+    var e1 = string.indexOf(pemText, "-----END CERTIFICATE-----");
+    if(!b1 || !e1 || e1 <= b1) return null;
+    var b64 = string.slice(pemText, b1 + 27, e1 - 1);
+    b64 = string.replace(b64, "[\r\n\t ]", "");
+    if(#b64 == 0) return null;
+    return base64.decode(b64);
+};
+
+inspectCert = function(baseDir, certPath) {
+    if(!certPath || !io.exists(certPath)) {
+        return { valid = false, error = "certificate file not found" };
+    }
+    var rawPem = string.load(certPath);
+    var der = extractPemDer(rawPem);
+    if(!der || #der < 32) {
+        return { valid = false, error = "invalid X.509 PEM certificate" };
+    }
+
+    var certSeq = asnReadTlv(der, 1, #der);
+    if(!certSeq || certSeq.tag != 0x30) {
+        return { valid = false, error = "corrupt X.509 DER sequence" };
+    }
+    var tbsSeq = asnReadTlv(der, certSeq.valStart, certSeq.valEnd);
+    if(!tbsSeq || tbsSeq.tag != 0x30) {
+        return { valid = false, error = "corrupt TBSCertificate" };
+    }
+
+    var p = tbsSeq.valStart;
+    var first = asnReadTlv(der, p, tbsSeq.valEnd);
+    if(!first) return { valid = false, error = "empty TBSCertificate" };
+
+    // Optional [0] EXPLICIT version
+    var serialTlv = first;
+    if(first.tag == 0xA0) {
+        serialTlv = asnReadTlv(der, first.nextPos, tbsSeq.valEnd);
+    }
+    if(!serialTlv) return { valid = false, error = "missing serialNumber" };
+
+    var sigAlgTlv = asnReadTlv(der, serialTlv.nextPos, tbsSeq.valEnd);
+    if(!sigAlgTlv) return { valid = false, error = "missing signatureAlgorithm" };
+
+    var issuerTlv = asnReadTlv(der, sigAlgTlv.nextPos, tbsSeq.valEnd);
+    if(!issuerTlv || issuerTlv.tag != 0x30) return { valid = false, error = "missing issuer" };
+
+    var validityTlv = asnReadTlv(der, issuerTlv.nextPos, tbsSeq.valEnd);
+    if(!validityTlv || validityTlv.tag != 0x30) return { valid = false, error = "missing validity" };
+
+    var subjectTlv = asnReadTlv(der, validityTlv.nextPos, tbsSeq.valEnd);
+    if(!subjectTlv || subjectTlv.tag != 0x30) return { valid = false, error = "missing subject" };
+
+    var nbTlv = asnReadTlv(der, validityTlv.valStart, validityTlv.valEnd);
+    var naTlv = nbTlv ? asnReadTlv(der, nbTlv.nextPos, validityTlv.valEnd) : null;
+
+    return {
+        valid = true;
+        subject = asnDecodeName(der, subjectTlv);
+        issuer = asnDecodeName(der, issuerTlv);
+        notBefore = asnDecodeTime(der, nbTlv);
+        notAfter = asnDecodeTime(der, naTlv);
+    };
+};
+
+matchSniDomain = function(pattern, sni) {
+    if(!pattern || !sni) return false;
+    var p = string.lower(string.trim(pattern));
+    var s = string.lower(string.trim(sni));
+    if(p == s) return true;
+    if(string.startWith(p, "*.")) {
+        var suf = string.slice(p, 2); // ".example.com"
+        if(string.endWith(s, suf) && #s > #suf) return true;
+    }
+    return false;
+};

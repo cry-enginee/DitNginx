@@ -1,0 +1,17 @@
+// DitNginx High-Performance Cross-Platform Multi-Core HTTP/HTTPS/Proxy/Static/WS Worker Loader
+namespace ditnginx.http_worker;
+var io, string, bundle = ..io, ..string, ..bundle;
+
+getWorkerCode = function(baseDir) {
+    if(bundle && bundle.exists) {
+        if(bundle.exists("http_worker_entry.aardio")) {
+            return bundle.read("http_worker_entry.aardio");
+        }
+        if(bundle.exists("lib/ditnginx/http_worker_entry.aardio")) {
+            return bundle.read("lib/ditnginx/http_worker_entry.aardio");
+        }
+    }
+    var p = io.joinpath(baseDir || ".", "lib", "ditnginx", "http_worker_entry.aardio");
+    if(!io.exists(p) && io.searchFile) p = io.searchFile("ditnginx/http_worker_entry.aardio") || p;
+    return string.load(p);
+};

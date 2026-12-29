@@ -1,0 +1,532 @@
+// DitNginx Configuration Schema, Validation, Snapshots & Persistence (Cross-Platform)
+import JSON;
+import ditnginx.ssl;
+
+namespace ditnginx.config;
+var io, string, table, math, time, JSON, call, type, tostring, tonumber, ditnginx, _OS =
+    ..io, ..string, ..table, ..math, ..time, ..JSON, ..call, ..type, ..tostring, ..tonumber, ..ditnginx, .._OS;
+
+var isWin = (_OS == "windows");
+
+var resolvePath = function(baseDir, p) {
+    if(!p || #p == 0) return "";
+    if(isWin) {
+        if(string.match(p, "^[A-Za-z]\:") || string.startWith(p, "\\\\")) {
+            return io.fullpath(p);
+        }
+        var cleanRel = string.trimleft(p, "/\\");
+        return io.fullpath(io.joinpath(baseDir, cleanRel));
+    }
+    if(string.startWith(p, "/")) {
+        return io.fullpath(p);
+    }
+    return io.fullpath(io.joinpath(baseDir, p));
+};
+
+self.resolvePath = resolvePath;
+
+defaultConfig = function(baseDir) {
+    var cpus = ditnginx.ssl.getCpuCount(baseDir);
+    if(cpus < 2) cpus = 2;
+    if(cpus > 16) cpus = 16;
+
+    return {
+        version = 1;
+        global = {
+            worker_processes = "auto";
+            resolved_workers = cpus;
+            worker_connections = 4096;
+            keepalive_timeout = 65;
+            keepalive_requests = 1000;
+            client_max_body_size = 10485760;
+            admin_host = "127.0.0.1";
+            admin_port = 9090;
+            access_log = "logs/access.log";
+            error_log = "logs/error.log";
+            gzip = true;
+            gzip_min_length = 256;
+            gzip_comp_level = 5;
+            gzip_types = "text/plain text/css application/json application/javascript text/xml application/xml text/javascript image/svg+xml";
+            server_tokens = false;
+        };
+        ssl_certs = {
+            {
+                id = "default";
+                name = "Default Self-Signed (localhost)";
+                domains = { "localhost", "127.0.0.1" };
+                certFile = "conf/certs/default.crt";
+                keyFile = "conf/certs/default.key";
+                pfxFile = "";
+                password = "";
+                alpn = "http/1.1";
+            }
+        };
+        upstreams = {
+            {
+                id = "up_backend";
+                name = "backend_pool";
+                type = "http";
+                lb = "round_robin";
+                hash_key = "$remote_addr";
+                keepalive = 32;
+                proxy_next_upstream = { "error", "timeout", "http_502", "http_503", "http_504" };
+                health_check = {
+                    enabled = true;
+                    protocol = "http";
+                    path = "/health";
+                    interval_ms = 3000;
+                    timeout_ms = 1200;
+                    fall = 2;
+                    rise = 2;
+                    expected_status = 200;
+                };
+                circuit_breaker = {
+                    enabled = true;
+                    error_threshold = 5;
+                    open_ms = 10000;
+                };
+                fallback = {
+                    enabled = true;
+                    status = 503;
+                    content_type = "application/json; charset=utf-8";
+                    body = '{"error":"service_unavailable","message":"All upstream nodes failed; DitNginx failover fallback active."}';
+                    backup_upstream = "";
+                };
+                nodes = {
+                    { host = "127.0.0.1", port = 18081, weight = 2, max_fails = 3, fail_timeout = 10, backup = false, down = false };
+                    { host = "127.0.0.1", port = 18082, weight = 1, max_fails = 3, fail_timeout = 10, backup = false, down = false };
+                    { host = "127.0.0.1", port = 18083, weight = 1, max_fails = 2, fail_timeout = 10, backup = true,  down = false };
+                };
+            };
+            {
+                id = "up_stream_tcp";
+                name = "tcp_cluster";
+                type = "stream";
+                lb = "least_conn";
+                hash_key = "$remote_addr";
+                keepalive = 0;
+                proxy_next_upstream = { "error", "timeout" };
+                health_check = {
+                    enabled = true;
+                    protocol = "tcp";
+                    path = "";
+                    interval_ms = 3000;
+                    timeout_ms = 1000;
+                    fall = 2;
+                    rise = 2;
+                    expected_status = 200;
+                };
+                circuit_breaker = {
+                    enabled = true;
+                    error_threshold = 3;
+                    open_ms = 8000;
+                };
+                fallback = {
+                    enabled = false;
+                    status = 503;
+                    content_type = "text/plain";
+                    body = "";
+                    backup_upstream = "";
+                };
+                nodes = {
+                    { host = "127.0.0.1", port = 19001, weight = 1, max_fails = 2, fail_timeout = 10, backup = false, down = false };
+                    { host = "127.0.0.1", port = 19002, weight = 1, max_fails = 2, fail_timeout = 10, backup = true,  down = false };
+                };
+            };
+        };
+        http_servers = {
+            {
+                id = "srv_http_main";
+                name = "Main HTTP Gateway";
+                enabled = true;
+                listen_ip = "0.0.0.0";
+                listen_port = 8080;
+                ssl = false;
+                ssl_cert_id = "default";
+                http_redirect_https = false;
+                https_port = 8443;
+                server_names = { "localhost", "127.0.0.1", "_" };
+                root = "html";
+                index = { "index.html", "index.htm" };
+                autoindex = false;
+                gzip = true;
+                rate_limit = { enabled = false, rate_per_sec = 100, burst = 50 };
+                conn_limit = { enabled = false, max_conns = 200 };
+                cache = { enabled = true, ttl_sec = 30, max_bytes = 33554432 };
+                locations = {
+                    {
+                        match_type = "exact";
+                        path = "/nginx_status";
+                        type = "status";
+                        allow_ips = {};
+                        deny_ips = {};
+                    };
+                    {
+                        match_type = "prefix";
+                        path = "/api/";
+                        type = "proxy";
+                        proxy_upstream = "backend_pool";
+                        proxy_pass = "http://backend_pool";
+                        websocket = true;
+                        proxy_connect_timeout_ms = 2000;
+                        proxy_read_timeout_ms = 15000;
+                        cache_ttl = 0;
+                        proxy_headers = {
+                            ["X-Real-IP"] = "$remote_addr";
+                            ["X-Forwarded-For"] = "$proxy_add_x_forwarded_for";
+                            ["X-Forwarded-Proto"] = "$scheme";
+                        };
+                        add_headers = {
+                            ["X-Powered-By"] = "DitNginx/2.0";
+                        };
+                    };
+                    {
+                        match_type = "prefix";
+                        path = "/";
+                        type = "static";
+                        root = "html";
+                        index = { "index.html", "index.htm" };
+                        try_files = "$uri $uri/ /index.html";
+                        autoindex = true;
+                        add_headers = {
+                            ["X-Served-By"] = "DitNginx-IOCP";
+                        };
+                    };
+                };
+            };
+            {
+                id = "srv_https_main";
+                name = "Main HTTPS Gateway (SSL/SNI)";
+                enabled = true;
+                listen_ip = "0.0.0.0";
+                listen_port = 8443;
+                ssl = true;
+                ssl_cert_id = "default";
+                http_redirect_https = false;
+                server_names = { "localhost", "127.0.0.1", "_" };
+                root = "html";
+                index = { "index.html", "index.htm" };
+                autoindex = false;
+                gzip = true;
+                rate_limit = { enabled = false, rate_per_sec = 100, burst = 50 };
+                conn_limit = { enabled = false, max_conns = 200 };
+                cache = { enabled = true, ttl_sec = 30, max_bytes = 33554432 };
+                locations = {
+                    {
+                        match_type = "exact";
+                        path = "/nginx_status";
+                        type = "status";
+                    };
+                    {
+                        match_type = "prefix";
+                        path = "/api/";
+                        type = "proxy";
+                        proxy_upstream = "backend_pool";
+                        proxy_pass = "http://backend_pool";
+                        websocket = true;
+                        proxy_connect_timeout_ms = 2000;
+                        proxy_read_timeout_ms = 15000;
+                        proxy_headers = {
+                            ["X-Real-IP"] = "$remote_addr";
+                            ["X-Forwarded-For"] = "$proxy_add_x_forwarded_for";
+                            ["X-Forwarded-Proto"] = "https";
+                        };
+                    };
+                    {
+                        match_type = "prefix";
+                        path = "/";
+                        type = "static";
+                        root = "html";
+                        index = { "index.html", "index.htm" };
+                        try_files = "$uri $uri/ /index.html";
+                        autoindex = true;
+                        add_headers = {
+                            ["Strict-Transport-Security"] = "max-age=31536000";
+                        };
+                    };
+                };
+            };
+        };
+        stream_servers = {
+            {
+                id = "stream_tcp_main";
+                name = "TCP L4 Load Balancer";
+                enabled = false;
+                listen_ip = "0.0.0.0";
+                listen_port = 9000;
+                protocol = "tcp";
+                ssl = false;
+                ssl_cert_id = "default";
+                ssl_preread = false;
+                proxy_upstream = "tcp_cluster";
+                proxy_timeout_sec = 30;
+                connect_timeout_ms = 2000;
+                sni_routes = {};
+            };
+        };
+    };
+};
+
+ensureEnvironment = function(baseDir) {
+    io.createDir(io.joinpath(baseDir, "conf"));
+    io.createDir(io.joinpath(baseDir, "conf", "certs"));
+    io.createDir(io.joinpath(baseDir, "conf", "snapshots"));
+    io.createDir(io.joinpath(baseDir, "html"));
+    io.createDir(io.joinpath(baseDir, "logs"));
+
+    var crt = io.joinpath(baseDir, "conf", "certs", "default.crt");
+    var key = io.joinpath(baseDir, "conf", "certs", "default.key");
+    if(!io.exists(crt) || !io.exists(key)) {
+        ditnginx.ssl.generateSelfSigned(baseDir, "localhost", "localhost,127.0.0.1", 3650, crt, key);
+    }
+
+    var idxPath = io.joinpath(baseDir, "html", "index.html");
+    if(!io.exists(idxPath)) {
+        var html = '<!doctype html><html><head><meta charset="utf-8"><title>Welcome to DitNginx</title><style>body{font-family:system-ui,-apple-system,sans-serif;background:#0f172a;color:#e2e8f0;max-width:720px;margin:64px auto;padding:24px;line-height:1.6}h1{color:#38bdf8;margin-bottom:8px}code{background:#1e293b;padding:2px 6px;border-radius:4px;color:#34d399}.card{background:#1e293b;border:1px solid #334155;border-radius:10px;padding:18px;margin-top:18px}</style></head><body><h1>Welcome to DitNginx!</h1><p>High-performance Cross-Platform Multi-Core Proactor (IOCP / io_uring / epoll / kqueue) + Tier B JIT Gateway powered by <b>DIT 2.0</b>.</p><div class="card"><b>Active Capabilities:</b><ul><li>Cross-Platform Native Proactor + Tier B JIT (Windows / Linux / macOS)</li><li>HTTP/1.1 Keep-Alive, Static Cache, Gzip, Range, WebSocket</li><li>SSL/TLS Termination &amp; Multi-Domain SNI Routing (Schannel / OpenSSL)</li><li>L4 Stream TCP / UDP Proxy &amp; <code>ssl_preread</code> SNI Passthrough</li><li>Load Balancing, Active/Passive Health Checks, Circuit Breaker &amp; Failover</li></ul></div></body></html>';
+        string.save(idxPath, html);
+    }
+
+    var errPath = io.joinpath(baseDir, "html", "50x.html");
+    if(!io.exists(errPath)) {
+        var h50 = '<!doctype html><html><head><meta charset="utf-8"><title>503 Service Temporarily Unavailable</title></head><body style="font-family:sans-serif;margin:60px auto;max-width:600px"><h1>503 Service Temporarily Unavailable</h1><p>Upstream cluster is currently unavailable. DitNginx failover page.</p></body></html>';
+        string.save(errPath, h50);
+    }
+};
+
+normalize = function(baseDir, cfg) {
+    if(type(cfg) != "table") cfg = defaultConfig(baseDir);
+    cfg.version = cfg.version || 1;
+    if(type(cfg.global) != "table") cfg.global = defaultConfig(baseDir).global;
+    var g = cfg.global;
+    var cpus = ditnginx.ssl.getCpuCount(baseDir);
+    if(g.worker_processes == "auto" || !tonumber(g.worker_processes)) {
+        g.resolved_workers = cpus > 16 ? 16 : (cpus < 1 ? 2 : cpus);
+    } else {
+        var n = math.floor(tonumber(g.worker_processes));
+        if(n < 1) n = 1;
+        if(n > 64) n = 64;
+        g.resolved_workers = n;
+    }
+    g.worker_connections = tonumber(g.worker_connections) || 4096;
+    g.keepalive_timeout = tonumber(g.keepalive_timeout) || 65;
+    g.keepalive_requests = tonumber(g.keepalive_requests) || 1000;
+    g.client_max_body_size = tonumber(g.client_max_body_size) || 10485760;
+    g.admin_host = g.admin_host || "127.0.0.1";
+    g.admin_port = tonumber(g.admin_port) || 9090;
+    g.gzip = (g.gzip !== null) ? (g.gzip ? true : false) : true;
+    g.gzip_min_length = tonumber(g.gzip_min_length) || 256;
+    g.gzip_comp_level = tonumber(g.gzip_comp_level) || 5;
+    g.gzip_types = g.gzip_types || "text/plain text/css application/json application/javascript text/xml application/xml";
+
+    if(type(cfg.ssl_certs) != "table") cfg.ssl_certs = {};
+    if(type(cfg.upstreams) != "table") cfg.upstreams = {};
+    if(type(cfg.http_servers) != "table") cfg.http_servers = {};
+    if(type(cfg.stream_servers) != "table") cfg.stream_servers = {};
+    return cfg;
+};
+
+validate = function(baseDir, cfg) {
+    var errs = {};
+    var warns = {};
+    if(type(cfg) != "table") {
+        table.push(errs, "Configuration root must be an object");
+        return false, errs, warns;
+    }
+    cfg = normalize(baseDir, cfg);
+
+    var upstreamMap = {};
+    for(i = 1; #cfg.upstreams; 1) {
+        var u = cfg.upstreams[i];
+        if(!u.name || #string.trim(u.name) == 0) {
+            table.push(errs, "Upstream #" ++ i ++ " missing name");
+        } else {
+            upstreamMap[u.name] = u;
+        }
+        if(!u.nodes || #u.nodes == 0) {
+            table.push(warns, "Upstream '" ++ (u.name || i) ++ "' has 0 backend nodes");
+        } else {
+            for(ni = 1; #u.nodes; 1) {
+                var nd = u.nodes[ni];
+                var p = tonumber(nd.port);
+                if(!nd.host || #nd.host == 0 || !p || p < 1 || p > 65535) {
+                    table.push(errs, "Upstream '" ++ (u.name || i) ++ "' node #" ++ ni ++ " invalid host:port");
+                }
+            }
+        }
+    }
+
+    var certMap = {};
+    for(i = 1; #cfg.ssl_certs; 1) {
+        var c = cfg.ssl_certs[i];
+        if(c.id) certMap[c.id] = c;
+        if(c.certFile && #c.certFile > 0) {
+            var cp = resolvePath(baseDir, c.certFile);
+            if(!io.exist(cp)) table.push(warns, "SSL cert file not found: " ++ c.certFile);
+        }
+        if(c.keyFile && #c.keyFile > 0) {
+            var kp = resolvePath(baseDir, c.keyFile);
+            if(!io.exist(kp)) table.push(warns, "SSL key file not found: " ++ c.keyFile);
+        }
+    }
+
+    var httpPorts = {};
+    for(i = 1; #cfg.http_servers; 1) {
+        var s = cfg.http_servers[i];
+        if(s.enabled === false) continue;
+        var p = tonumber(s.listen_port);
+        if(!p || p < 1 || p > 65535) {
+            table.push(errs, "HTTP server '" ++ (s.name || i) ++ "' invalid listen_port");
+            continue;
+        }
+        var pk = (s.listen_ip || "0.0.0.0") ++ ":" ++ p;
+        if(httpPorts[pk] && httpPorts[pk].ssl != (s.ssl ? true : false)) {
+            table.push(errs, "Port " ++ pk ++ " mixes SSL and non-SSL HTTP servers");
+        }
+        httpPorts[pk] = { ssl = s.ssl ? true : false };
+        if(s.ssl && s.ssl_cert_id && #s.ssl_cert_id > 0 && !certMap[s.ssl_cert_id]) {
+            table.push(warns, "HTTP server '" ++ (s.name || i) ++ "' references missing ssl_cert_id: " ++ s.ssl_cert_id);
+        }
+        if(s.locations) {
+            for(li = 1; #s.locations; 1) {
+                var loc = s.locations[li];
+                if(loc.type == "proxy" && loc.proxy_upstream && #loc.proxy_upstream > 0 && !upstreamMap[loc.proxy_upstream]) {
+                    table.push(warns, "Location '" ++ (loc.path || "/") ++ "' references unknown upstream: " ++ loc.proxy_upstream);
+                }
+            }
+        }
+    }
+
+    var streamPorts = {};
+    for(i = 1; #cfg.stream_servers; 1) {
+        var ss = cfg.stream_servers[i];
+        if(ss.enabled === false) continue;
+        var p = tonumber(ss.listen_port);
+        if(!p || p < 1 || p > 65535) {
+            table.push(errs, "Stream server '" ++ (ss.name || i) ++ "' invalid listen_port");
+            continue;
+        }
+        var proto = ss.protocol || "tcp";
+        var key = proto ++ ":" ++ (ss.listen_ip || "0.0.0.0") ++ ":" ++ p;
+        if(streamPorts[key]) {
+            table.push(errs, "Duplicate stream listener on " ++ key);
+        }
+        streamPorts[key] = true;
+        if(proto == "tcp" && httpPorts[(ss.listen_ip || "0.0.0.0") ++ ":" ++ p]) {
+            table.push(errs, "TCP port conflict between HTTP and Stream on port " ++ p);
+        }
+        if(ss.proxy_upstream && #ss.proxy_upstream > 0 && !upstreamMap[ss.proxy_upstream]) {
+            table.push(warns, "Stream server '" ++ (ss.name || i) ++ "' references unknown upstream: " ++ ss.proxy_upstream);
+        }
+    }
+
+    return (#errs == 0), errs, warns;
+};
+
+load = function(baseDir) {
+    ensureEnvironment(baseDir);
+    var cfgPath = io.joinpath(baseDir, "conf", "ditnginx.json");
+    var nginxConfPath = io.joinpath(baseDir, "conf", "nginx.conf");
+    var baseCfg = null;
+    if(io.exist(cfgPath)) {
+        var rawTxt = string.load(cfgPath);
+        if(rawTxt && #rawTxt > 0) {
+            var ok, parsed = call(JSON.parse, JSON, rawTxt);
+            if(ok && type(parsed) == "table") {
+                baseCfg = normalize(baseDir, parsed);
+            }
+        }
+    }
+
+    // Auto-compile conf/nginx.conf if it exists and is newer than ditnginx.json (or ditnginx.json is missing)
+    if(io.exist(nginxConfPath)) {
+        var stConf = io.stat ? io.stat(nginxConfPath) : null;
+        var stJson = (baseCfg && io.stat) ? io.stat(cfgPath) : null;
+        var confNewer = (!baseCfg) || (stConf && stJson && stConf.mtime && stJson.mtime && stConf.mtime > stJson.mtime);
+        if(confNewer) {
+            var rawConf = string.load(nginxConfPath);
+            if(rawConf && #string.trim(rawConf) > 0) {
+                import ditnginx.nginx_ast;
+                var ast = ditnginx.nginx_ast.parse(rawConf);
+                var compiled = ditnginx.nginx_ast.compileToRuntime(baseDir, ast, baseCfg || defaultConfig(baseDir));
+                var norm = normalize(baseDir, compiled);
+                string.save(cfgPath, JSON.stringify(norm, true));
+                return norm;
+            }
+        }
+    }
+
+    if(baseCfg) return baseCfg;
+    var def = normalize(baseDir, defaultConfig(baseDir));
+    string.save(cfgPath, JSON.stringify(def, true));
+    return def;
+};
+
+save = function(baseDir, cfg, createSnap, snapLabel) {
+    ensureEnvironment(baseDir);
+    cfg = normalize(baseDir, cfg);
+    var cfgPath = io.joinpath(baseDir, "conf", "ditnginx.json");
+    var jsonStr = JSON.stringify(cfg, true);
+    if(createSnap && io.exist(cfgPath)) {
+        var oldTxt = string.load(cfgPath);
+        if(oldTxt && #oldTxt > 0) {
+            var stamp = tostring(time.tick());
+            var sname = "snapshot_" ++ stamp ++ ".json";
+            string.save(io.joinpath(baseDir, "conf", "snapshots", sname), oldTxt);
+        }
+    }
+    string.save(cfgPath, jsonStr);
+    return cfg;
+};
+
+listSnapshots = function(baseDir) {
+    var dir = io.joinpath(baseDir, "conf", "snapshots");
+    if(!io.exists(dir)) return {};
+    var out = {};
+    var files = io.list(dir);
+    if(type(files) == "table") {
+        for(i = 1; #files; 1) {
+            var name = tostring(files[i]);
+            var low = string.lower(name);
+            var isJsonSnap = string.startWith(low, "snapshot_") && string.endWith(low, ".json");
+            var isConfSnap = string.startWith(low, "nginx_") && string.endWith(low, ".conf");
+            if(isJsonSnap || isConfSnap) {
+                var fp = io.joinpath(dir, name);
+                var st = io.stat ? io.stat(fp) : null;
+                table.push(out, {
+                    id = name;
+                    kind = isConfSnap ? "nginx.conf" : "json";
+                    mtime = (st && st.mtime) ? st.mtime : 0;
+                    size = st ? st.size : #(string.load(fp) : "");
+                });
+            }
+        }
+    }
+    table.sort(out, function(a, b) {
+        if(a.mtime != b.mtime) return a.mtime > b.mtime;
+        return a.id > b.id;
+    });
+    return out;
+};
+
+rollbackSnapshot = function(baseDir, snapId, currentCfg) {
+    if(!snapId || type(snapId) != "string" || !string.match(snapId, "^[A-Za-z0-9_.\-]+$") || string.indexOf(snapId, "..") != null) {
+        return null, "invalid snapshot id";
+    }
+    var fp = io.joinpath(baseDir, "conf", "snapshots", snapId);
+    if(!io.exist(fp)) return null, "snapshot not found";
+    var txt = string.load(fp);
+    if(!txt || #txt == 0) return null, "empty snapshot file";
+
+    if(string.endWith(string.lower(snapId), ".conf")) {
+        import ditnginx.nginx_ast;
+        var ast = ditnginx.nginx_ast.parse(txt);
+        var baseCfg = currentCfg || load(baseDir);
+        var compiled = ditnginx.nginx_ast.compileToRuntime(baseDir, ast, baseCfg);
+        var saved = save(baseDir, compiled, true, "before_rollback");
+        return saved, null, txt;
+    }
+
+    var ok, parsed = call(JSON.parse, JSON, txt);
+    if(!ok || type(parsed) != "table") return null, "corrupt snapshot JSON";
+    return save(baseDir, parsed, true, "before_rollback"), null, null;
+};

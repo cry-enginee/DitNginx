@@ -1,0 +1,100 @@
+// DitNginx Multi-Core IOCP Performance Benchmark Suite
+import ditnginx.config;
+import ditnginx.server;
+
+var baseDir = "d:\\project\\DitNginx";
+var P_HTTP = 18980;
+var P_HTTPS = 18943;
+
+var runBench = function(label, port, path, clientThreads, connsPerThread, rounds, pipe, useTls) {
+    var totalAtom = sync.atomic("bench:total", 0);
+    totalAtom.set(0);
+    var clientCode = '
+        var total = sync.atomic("bench:total", 0);
+        var port = ' ++ tostring(port) ++ ';
+        var path = "' ++ path ++ '";
+        var conns = ' ++ tostring(connsPerThread) ++ ';
+        var rounds = ' ++ tostring(rounds) ++ ';
+        var pipe = ' ++ tostring(pipe) ++ ';
+        var useTls = ' ++ (useTls ? "true" : "false") ++ ';
+        var req = "GET " ++ path ++ \' HTTP/1.1\\r\\nHost: localhost\\r\\nConnection: keep-alive\\r\\n\\r\\n\';
+        var batch = string.repeat(pipe, req);
+        var tlsCtx = useTls ? aio.tlsContext({ server = false, verify = false, alpn = "http/1.1" }) : null;
+        aio.run(function() {
+            for(i = 1; conns; 1) {
+                aio.spawn(function() {
+                    var cli = aio.connect("127.0.0.1", port);
+                    if(!cli) return;
+                    if(useTls) {
+                        if(!cli.startTls({ context = tlsCtx, serverName = "localhost" })) { cli.close(); return; }
+                    }
+                    var localOk = 0;
+                    for(r = 1; rounds; 1) {
+                        if(!cli.send(batch)) break;
+                        var got = 0;
+                        var acc = "";
+                        while(got < pipe) {
+                            var d = cli.recv(32768);
+                            if(!d) break;
+                            acc = acc ++ d;
+                            var _, cnt = string.replace(acc, "HTTP/1.1 ", "");
+                            if(cnt >= pipe) { got = pipe; break; }
+                        }
+                        localOk += got;
+                    }
+                    total.add(localOk);
+                    cli.close();
+                });
+            }
+        });
+        return 0;
+    ';
+    var t0 = time.tick();
+    aio.workers(clientThreads, "aardio-jit", clientCode);
+    var dt = (time.tick() - t0) / 1000.0;
+    if(dt <= 0.001) dt = 0.001;
+    var n = totalAtom.get();
+    print(string.format("[BENCH] %-34s | reqs=%6d | time=%.3fs | QPS=%9.0f", label, n, dt, n / dt));
+};
+
+var master = ditnginx.server.MasterServer(baseDir);
+var nworkers = master.cfg.global.resolved_workers || 6;
+master.cfg = ditnginx.config.normalize(baseDir, {
+    global = {
+        worker_processes = nworkers;
+        worker_connections = 4096;
+        keepalive_requests = 100000;
+        gzip = true;
+    };
+    ssl_certs = {
+        { id = "default", name = "Default", domains = { "localhost" }, certFile = "conf/certs/default.crt", keyFile = "conf/certs/default.key", alpn = "http/1.1" };
+    };
+    http_servers = {
+        {
+            id = "b_http", name = "Bench HTTP", enabled = true, listen_ip = "127.0.0.1", listen_port = P_HTTP,
+            ssl = false, server_names = { "localhost" }, root = "html", index = { "index.html" }, gzip = true,
+            locations = {
+                { match_type = "exact", path = "/ping", type = "return", return_code = 200, return_body = "OK" };
+                { match_type = "prefix", path = "/", type = "static", root = "html", index = { "index.html" } };
+            };
+        };
+        {
+            id = "b_https", name = "Bench HTTPS", enabled = true, listen_ip = "127.0.0.1", listen_port = P_HTTPS,
+            ssl = true, ssl_cert_id = "default", server_names = { "localhost" },
+            locations = {
+                { match_type = "exact", path = "/ping", type = "return", return_code = 200, return_body = "OK" };
+            };
+        };
+    };
+});
+
+master.startDataPlane();
+sleep(150);
+print(string.format("DitNginx Benchmark (backend=%s, tls=%s, workers=%d)", aio.backend(), aio.tlsBackend(), nworkers));
+print("--------------------------------------------------------------------------------");
+runBench("HTTP/1.1 Return 200 (pipe=16)",  P_HTTP,  "/ping", 4, 8, 200, 16, false);
+runBench("HTTP/1.1 Return 200 (pipe=1)",   P_HTTP,  "/ping", 4, 8, 300, 1,  false);
+runBench("HTTP/1.1 Static Cached (pipe=8)",P_HTTP,  "/",     4, 8, 150, 8,  false);
+runBench("HTTPS Schannel TLS (pipe=8)",    P_HTTPS, "/ping", 4, 4, 100, 8,  true);
+print("--------------------------------------------------------------------------------");
+master.stopDataPlane();
